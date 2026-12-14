@@ -11,7 +11,7 @@ on:
   workflow_run: {workflows: ["check", "ci", "CI"], types: [completed]}
   workflow_dispatch: {}
 concurrency: {group: merge-gate, cancel-in-progress: false}
-permissions: {contents: write, pull-requests: write, issues: write, checks: read}
+permissions: {contents: write, pull-requests: write, issues: write, checks: read, statuses: read, actions: read}
 jobs:
   merge-gate:
     runs-on: ubuntu-latest
