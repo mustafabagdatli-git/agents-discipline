@@ -39,6 +39,22 @@ HIS_WORD_PATHS = re.compile(
 HOLD_LABELS = {"hold", "needs-his-word"}
 GREEN = {"success", "skipped", "neutral"}  # but at least one check must be a real success
 SELF_CHECKS = {"merge-gate"}
+# A repo can add its own rules in .github/merge-gate.json on main (read from the checkout of main,
+# never from the PR): "his_word" more path patterns that need his word; "needs_line" a body line a PR
+# must carry when it touches some paths, e.g. a test run only a machine can do; "also_push" branches
+# moved to the merge commit after a merge (fast-forward only).
+CONFIG_FILE = os.path.join(".github", "merge-gate.json")
+
+
+def load_config(path=CONFIG_FILE):
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        cfg = json.load(f)
+    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why"}
+    if unknown:
+        raise RuntimeError(f"unknown keys in {path}: {sorted(unknown)}")
+    return cfg
 
 
 def gh(*args, raw=False):
@@ -118,9 +134,16 @@ def decide(pr, facts):
         no.append("no Risk: line")
     if not re.search(r"^\s*Undo:", body, re.MULTILINE):
         no.append("no Undo: line")
-    his = [f for f in facts["files"] if HIS_WORD_PATHS.search(f)]
+    cfg = facts.get("config") or {}
+    extra = [re.compile(p) for p in cfg.get("his_word", [])]
+    his = [f for f in facts["files"] if HIS_WORD_PATHS.search(f) or any(x.search(f) for x in extra)]
     if his:
         no.append(f"needs his word, touches {', '.join(his[:3])}")
+    for rule in cfg.get("needs_line", []):
+        touched = [f for f in facts["files"] if re.search(rule["paths"], f)]
+        line = rule["line"].replace("{sha7}", re.escape(facts.get("head", "")[:7]))
+        if touched and not re.search(line, body, re.MULTILINE):
+            no.append(f"touches {touched[0]}: {rule['why']}")
     held = HOLD_LABELS & {l["name"] for l in pr.get("labels", [])}
     if held:
         no.append(f"label {', '.join(held)}")
@@ -174,7 +197,7 @@ def gather(pr, default_branch):
         files.append(f["filename"])
         if f.get("previous_filename"):  # a rename away from a protected path counts too
             files.append(f["previous_filename"])
-    return {"default_branch": default_branch, "behind_by": cmp["behind_by"], "checks": checks,
+    return {"default_branch": default_branch, "head": head, "behind_by": cmp["behind_by"], "checks": checks,
             "codex_on_head": codex, "codex_open_threads": open_threads,
             "codex_changes_requested": latest == "CHANGES_REQUESTED",
             "gemini_on_head": gem_on, "gemini_open": gem_open or [], "files": files}
@@ -203,34 +226,54 @@ def undo_works(pr, default_branch):
         return run("rev-parse", "HEAD^{tree}").stdout.strip() == before
 
 
-def pilot_stop():
+def pilot_stop(default_branch="main"):
     """The pilot's fail line (his pick, 14 Dec): one revert or two "bad" taps among the
-    auto-merged PRs stops all merging by rule until the workflow is changed."""
+    auto-merged PRs stops all merging by rule until the workflow is changed.
+    A revert counts whether or not anyone labels it: a commit on main that says
+    "This reverts commit <sha>" for an auto-merged PR's merge commit, or is titled
+    Revert "<that PR's title>", counts as well as a `reverted` label."""
     merged = gh_all(f"repos/{REPO}/issues?state=closed&labels=auto-merged")
     bad = sum(1 for i in merged if any(lb["name"] == "pilot-bad" for lb in i["labels"]))
     reverted = sum(1 for i in merged if any(lb["name"] == "reverted" for lb in i["labels"]))
+    if merged and not reverted:
+        prs = [gh(f"repos/{REPO}/pulls/{i['number']}") for i in merged]
+        since = min(p["merged_at"] for p in prs if p.get("merged_at"))
+        commits = gh_all(f"repos/{REPO}/commits?sha={default_branch}&since={since}")
+        reverted = count_reverts(prs, [c["commit"]["message"] for c in commits])
     if reverted >= 1 or bad >= 2:
         return f"pilot stopped: {reverted} reverted, {bad} marked bad; merges need his word again"
     return ""
 
 
+def count_reverts(prs, messages):
+    """How many auto-merged PRs a commit on main reverts (by merge sha or by GitHub's revert title)."""
+    hit = 0
+    for p in prs:
+        sha, title = p.get("merge_commit_sha") or "", p.get("title") or ""
+        if any((sha and f"This reverts commit {sha}" in m) or m.startswith(f'Revert "{title}') for m in messages):
+            hit += 1
+    return hit
+
+
 def main():
     only = int(sys.argv[sys.argv.index("--pr") + 1]) if "--pr" in sys.argv else None
     default_branch = gh(f"repos/{REPO}")["default_branch"]
-    stop = pilot_stop()
+    stop = pilot_stop(default_branch)
+    cfg = load_config()
     prs = gh_all(f"repos/{REPO}/pulls?state=open")
     for pr in prs:
         if only and pr["number"] != only:
             continue
         try:
-            one(pr, default_branch, stop)
+            one(pr, default_branch, stop, cfg)
         except Exception as e:  # noqa: BLE001  one PR's error must not stop the others
             print(f"#{pr['number']}: error, left alone: {e}")
 
 
-def one(pr, default_branch, stop):
+def one(pr, default_branch, stop, cfg=None):
     facts = gather(pr, default_branch)
     facts["pilot_stopped"] = stop
+    facts["config"] = cfg or {}
     reasons = decide(pr, facts)
     if not reasons:
         facts["undo_ok"] = undo_works(pr, default_branch)
@@ -242,8 +285,13 @@ def one(pr, default_branch, stop):
     if os.environ.get("DRY"):
         print(f"{tag}: would merge")
         return
-    gh(f"repos/{REPO}/pulls/{pr['number']}/merge", "-X", "PUT", "-f", "merge_method=squash",
-       "-f", f"sha={pr['head']['sha']}")
+    merged = gh(f"repos/{REPO}/pulls/{pr['number']}/merge", "-X", "PUT", "-f", "merge_method=squash",
+                "-f", f"sha={pr['head']['sha']}")
+    for branch in facts["config"].get("also_push", []):
+        try:  # fast-forward only (force=false); a branch that moved on its own is left for the watch to flag
+            gh(f"repos/{REPO}/git/refs/heads/{branch}", "-X", "PATCH", "-f", f"sha={merged['sha']}", "-F", "force=false")
+        except RuntimeError as e:
+            print(f"{tag}: merged, but {branch} was not moved: {e}")
     gh(f"repos/{REPO}/issues/{pr['number']}/labels", "-f", "labels[]=auto-merged")
     lab = "Codex" if facts["codex_on_head"] else "Gemini"
     gh(f"repos/{REPO}/issues/{pr['number']}/comments", "-f", "body=" +
