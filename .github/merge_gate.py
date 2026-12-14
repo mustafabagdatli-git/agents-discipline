@@ -147,10 +147,15 @@ def gemini_from_runs(comments, number, workflow, default_branch):
     runs = set()
     for c in comments:
         if c.get("user", {}).get("login") == REVIEW_BOT and c["body"].startswith(GEMINI_MARK):
-            runs |= {int(x) for x in re.findall(r"/actions/runs/(\d+)", c["body"])}
+            runs |= {int(x) for x in re.findall(rf"^Run: https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)",
+                                                 c["body"], re.MULTILINE)}
     out = []
     for rid in sorted(runs):
-        if not run_is_trusted(gh(f"repos/{REPO}/actions/runs/{rid}"), workflow, default_branch):
+        try:
+            run = gh(f"repos/{REPO}/actions/runs/{rid}")
+        except RuntimeError:
+            continue  # a deleted run counts as no review, and doesn't stop the gate
+        if not run_is_trusted(run, workflow, default_branch):
             continue
         for art in gh(f"repos/{REPO}/actions/runs/{rid}/artifacts")["artifacts"]:
             if art["name"] != REVIEW_ARTIFACT or art.get("expired"):
