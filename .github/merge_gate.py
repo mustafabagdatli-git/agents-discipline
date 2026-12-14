@@ -39,7 +39,7 @@ import tempfile
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 OTHER_LAB = {"chatgpt-codex-connector[bot]", "chatgpt-codex-connector"}
 HIS_WORD_PATHS = re.compile(
-    r"^(\.github/|ci/|.*merge_gate\.py$|MERGING\.md$|(.*/)?decided\.md$)"
+    r"^(\.github/|ci/|.*merge_gate\.py$|.*other_lab_review\.py$|.*\.workflow\.yml$|MERGING\.md$|(.*/)?decided\.md$)"
     r"|(^|/)(\.env[^/]*|.*secret[^/]*|.*credential[^/]*|.*\.pem|.*\.key)$"
     r"|(^|/)[^/]*(billing|payment|stripe|invoice|pricing|spend)[^/]*(/|$)", re.IGNORECASE)
 HOLD_LABELS = {"hold", "needs-his-word"}
