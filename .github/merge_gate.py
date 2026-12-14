@@ -5,7 +5,8 @@ A pull request merges itself, with no word from him, only when every rule passes
   1. Ready (not a draft), targets the default branch, and holds all of main
      (so the CI that ran on it is the CI of what lands).
   2. CI finished green on the head commit.
-  3. A review from another lab covers the head commit: Codex's GitHub review, or a
+  3. A review from another lab covers the head commit: Codex's GitHub review (or its
+     "Reviewed commit" receipt when it found nothing), or a
      "Gemini review of <sha7>" comment. A new push makes it stale.
   4. Every finding is closed: Codex threads resolved; for Gemini, either "No serious
      problems found." or a later comment starting "Answered:" that names each number.
@@ -75,6 +76,22 @@ def gh_all(path, key=None):
         if len(items) < 100:
             return out
         page += 1
+
+
+def codex_receipt(comments, head):
+    """True when Codex's own receipt comment names the head commit.
+
+    A clean Codex run leaves no review, only an issue comment with a
+    codex-review-receipt marker and "Reviewed commit: `<sha prefix>`".
+    Findings still come as review threads, which block on their own.
+    """
+    for c in comments:
+        if c["user"]["login"] not in OTHER_LAB or "codex-review-receipt" not in c["body"]:
+            continue
+        m = re.search(r"Reviewed commit:\**\s*`([0-9a-f]{7,40})`", c["body"])
+        if m and head.startswith(m.group(1)):
+            return True
+    return False
 
 
 def gemini_state(comments, head, owner):
@@ -169,6 +186,7 @@ def gather(pr, default_branch):
     comments = gh_all(f"repos/{REPO}/issues/{n}/comments")
     codex_reviews = [r for r in reviews if r["user"]["login"] in OTHER_LAB]
     codex = any(r.get("commit_id") == head and r["state"] in ("COMMENTED", "APPROVED") for r in codex_reviews)
+    codex = codex or codex_receipt(comments, head)
     latest = codex_reviews[-1]["state"] if codex_reviews else ""
     # Open Codex threads block whatever commit they were on, and whoever reviewed the head.
     owner, name = REPO.split("/")
