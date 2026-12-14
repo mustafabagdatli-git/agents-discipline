@@ -118,7 +118,8 @@ TRUSTED_EVENTS = {"schedule", "workflow_dispatch"}
 
 def gemini_from_comments(comments, owner):
     """Gemini reviews as posted from the owner's account (repos with no "reviewer" workflow).
-    Each: {"head": sha7, "findings": count or None if unreadable, "cut": bool, "at": time}."""
+    Each: {"head": sha7, "findings": the finding numbers ([] when clean, None when unreadable),
+    "cut": bool, "at": time}."""
     out = []
     for c in comments:
         if c.get("user", {}).get("login") != owner:
@@ -126,9 +127,9 @@ def gemini_from_comments(comments, owner):
         m = re.match(rf"{GEMINI_MARK} of ([0-9a-f]{{7,40}})", c["body"])
         if not m:
             continue
-        n = re.findall(r"^(\d+)\. \*\*", c["body"], re.MULTILINE)
+        n = sorted({int(x) for x in re.findall(r"^(\d+)\. \*\*", c["body"], re.MULTILINE)})
         clean = "No serious problems found." in c["body"]
-        out.append({"head": m.group(1), "findings": 0 if clean else (len(n) or None),
+        out.append({"head": m.group(1), "findings": [] if clean else (n or None),
                     "cut": "only the first part was reviewed" in c["body"], "at": c["created_at"]})
     return out
 
@@ -143,12 +144,13 @@ def gemini_from_runs(comments, number, workflow, default_branch):
     """Gemini reviews of PR <number> made by the review workflow's own runs.
     The bot's comment only says which run to read; what counts is that run's artifact, which no
     other run (a branch's edited copy of a workflow included) can write into."""
-    import io, zipfile
-    runs = set()
+    import io
+    import zipfile
+    runs = {}
     for c in comments:
         if c.get("user", {}).get("login") == REVIEW_BOT and c["body"].startswith(GEMINI_MARK):
-            runs |= {int(x) for x in re.findall(rf"^Run: https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)",
-                                                 c["body"], re.MULTILINE)}
+            for x in re.findall(rf"^Run: https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)", c["body"], re.MULTILINE):
+                runs.setdefault(int(x), []).append(c)
     out = []
     for rid in sorted(runs):
         try:
@@ -158,11 +160,17 @@ def gemini_from_runs(comments, number, workflow, default_branch):
         if not run_is_trusted(run, workflow, default_branch):
             continue
         for art in gh(f"repos/{REPO}/actions/runs/{rid}/artifacts")["artifacts"]:
-            if art["name"] != REVIEW_ARTIFACT or art.get("expired"):
+            if art["name"] != REVIEW_ARTIFACT:
+                continue
+            if art.get("expired"):  # fail closed: the review is gone, so it covers nothing but still counts as a round
+                for c in runs[rid]:
+                    m = re.match(rf"{GEMINI_MARK} of ([0-9a-f]{{7,40}})", c["body"])
+                    out.append({"head": m.group(1) if m else "", "findings": None, "cut": True, "at": c["created_at"]})
                 continue
             with zipfile.ZipFile(io.BytesIO(gh_bytes(f"repos/{REPO}/actions/artifacts/{art['id']}/zip"))) as z:
                 got = json.loads(z.read("reviews.json"))
-            out += [{k: r[k] for k in ("head", "findings", "cut", "at")} for r in got if r.get("pr") == number]
+            out += [{"head": r["head"], "findings": list(range(1, r["findings"] + 1)) if isinstance(r["findings"], int)
+                     else r["findings"], "cut": r["cut"], "at": r["at"]} for r in got if r.get("pr") == number]
     return out
 
 
@@ -176,11 +184,11 @@ def review_state(reviews, comments, head, owner):
     review = max(mine, key=lambda r: r["at"])
     if review["cut"]:
         return False, None
-    if review["findings"] == 0:
+    if review["findings"] == []:
         return True, []
     if review["findings"] is None:
         return True, ["unreadable review"]  # findings in a form we can't count stay open
-    numbers = set(range(1, review["findings"] + 1))
+    numbers = set(review["findings"])
     answered = set()
     for c in comments:
         if c.get("user", {}).get("login") == owner and c["created_at"] > review["at"] and c["body"].startswith("Answered:"):
@@ -196,7 +204,7 @@ def gemini_state(comments, head, owner):
 def problem_rounds(gemini_reviews, codex_reviews):
     """The commits on which a review found problems (Codex leaves a review only when it has some;
     a clean run leaves a receipt comment). Each is one round of review and fix."""
-    shas = {r["head"][:7] for r in gemini_reviews if r["findings"] != 0}
+    shas = {r["head"][:7] for r in gemini_reviews if r["findings"] != [] and r["head"]}
     shas |= {r["commit_id"][:7] for r in codex_reviews if r.get("commit_id") and r["state"] in ("COMMENTED", "CHANGES_REQUESTED")}
     return sorted(shas)
 
