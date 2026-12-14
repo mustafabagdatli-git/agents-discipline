@@ -227,15 +227,32 @@ def ci_green(checks):
             and "success" in checks.values())
 
 
-def main_ci_green(default_branch, look_back=20):
-    """Main's CI, read on the newest main commit that has any. The gate merges with the workflow's
-    own token, and a push made with it starts no workflow, so a commit the gate merged carries no CI
-    of its own (Codex, handoff#9); its PR's CI was green on the PR head before it landed."""
-    for c in gh(f"repos/{REPO}/commits?sha={default_branch}&per_page={look_back}"):
-        checks = ci_results(c["sha"])[0]
-        if checks:
-            return ci_green(checks)
+def main_ci_green(default_branch, look_back=300):
+    """Main's CI. The gate merges with the workflow's own token, and a push made with it starts no
+    workflow, so a commit the gate merged carries no CI of its own (Codex, handoff#9); its PR's CI
+    was green on the PR head before it landed. So walk back from main's tip, past gate merges only,
+    to the newest commit with CI. Any other commit without CI yet (a hand merge whose run hasn't
+    registered) means not green: wait for it (Codex, claude-extras#48)."""
+    page = 1
+    while page * 100 <= look_back:
+        commits = gh(f"repos/{REPO}/commits?sha={default_branch}&per_page=100&page={page}")
+        for c in commits:
+            checks = ci_results(c["sha"])[0]
+            if checks:
+                return ci_green(checks)
+            if not is_gate_merge(c["sha"]):
+                return False
+        if len(commits) < 100:
+            return False
+        page += 1
     return False
+
+
+def is_gate_merge(sha):
+    """True when this main commit is the squash the gate made: an auto-merged PR's merge commit."""
+    return any(p.get("merge_commit_sha") == sha
+               and "auto-merged" in {lb["name"] for lb in p.get("labels", [])}
+               for p in gh(f"repos/{REPO}/commits/{sha}/pulls"))
 
 
 def gather(pr, default_branch):
