@@ -53,7 +53,8 @@ SELF_CHECKS = {"merge-gate"}
 STALL_LABEL = "merge-stalled"
 STALL_HOURS = 2
 # Reasons a person owns: a stall alert for these would be noise (his word, a label, a pasted line).
-PERSON_OWNED = ("draft", "his word", "label ", "pilot stopped", "review cap", "no Risk", "no Undo", "touches ", "targets ")
+PERSON_OWNED = ("draft", "his word", "label ", "pilot stopped", "review cap", "no Risk", "no Undo",
+                "touches ", "targets ")
 # A repo can add its own rules in .github/merge-gate.json on main (read from the checkout of main,
 # never from the PR): "his_word" more path patterns that need his word; "needs_line" a body line a PR
 # must carry when it touches some paths, e.g. a test run only a machine can do; "also_push" branches
@@ -215,6 +216,8 @@ def ci_results(sha):
     # Classic commit statuses too, not only check runs.
     for st in gh(f"repos/{REPO}/commits/{sha}/status")["statuses"]:
         checks[f"status:{st['context']}"] = {"success": "success", "pending": None}.get(st["state"], st["state"])
+        if st["state"] != "pending" and st.get("updated_at"):
+            done_at.append(st["updated_at"])  # the stall clock starts when the last result came in
     return checks, done_at
 
 
@@ -222,6 +225,17 @@ def ci_green(checks):
     """Finished, nothing failed, and at least one real success (the same test decide() makes)."""
     return (bool(checks) and all(c is not None and c in GREEN for c in checks.values())
             and "success" in checks.values())
+
+
+def main_ci_green(default_branch, look_back=20):
+    """Main's CI, read on the newest main commit that has any. The gate merges with the workflow's
+    own token, and a push made with it starts no workflow, so a commit the gate merged carries no CI
+    of its own (Codex, handoff#9); its PR's CI was green on the PR head before it landed."""
+    for c in gh(f"repos/{REPO}/commits?sha={default_branch}&per_page={look_back}"):
+        checks = ci_results(c["sha"])[0]
+        if checks:
+            return ci_green(checks)
+    return False
 
 
 def gather(pr, default_branch):
@@ -233,7 +247,7 @@ def gather(pr, default_branch):
         moved = gh(f"repos/{REPO}/compare/{cmp['merge_base_commit']['sha']}...{default_branch}")
         main_files = None if len(moved.get("files", [])) >= 300 else [  # GitHub lists 300 at most
             x for f in moved["files"] for x in (f["filename"], f.get("previous_filename")) if x]
-        main_green = ci_green(ci_results(gh(f"repos/{REPO}/commits/{default_branch}")["sha"])[0])
+        main_green = main_ci_green(default_branch)
     checks, done_at = ci_results(head)
     reviews = gh_all(f"repos/{REPO}/pulls/{n}/reviews")
     comments = gh_all(f"repos/{REPO}/issues/{n}/comments")
@@ -370,7 +384,7 @@ def stalled(pr, facts, reasons, now, hours=STALL_HOURS):
 
 def _ts(s):
     import datetime as dt
-    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+    return dt.datetime.fromisoformat(s)  # Python 3.11+ reads the trailing Z
 
 
 def count_reverts(prs, messages):
@@ -434,7 +448,7 @@ def one(pr, default_branch, stop, cfg=None):
     if reasons:
         print(f"{tag}: waits: {'; '.join(reasons)}")
         import datetime as dt
-        hours = stalled(pr, facts, reasons, dt.datetime.now(dt.timezone.utc),
+        hours = stalled(pr, facts, reasons, dt.datetime.now(dt.UTC),
                         facts["config"].get("stall_hours", STALL_HOURS))
         if hours:
             alert_stall(pr, reasons, hours, facts["comments"])
