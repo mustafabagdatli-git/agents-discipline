@@ -6,16 +6,21 @@ A pull request merges itself, with no word from him, only when every rule passes
      (so the CI that ran on it is the CI of what lands).
   2. CI finished green on the head commit.
   3. A review from another lab covers the head commit: Codex's GitHub review (or its
-     "Reviewed commit" receipt when it found nothing), or a
-     "Gemini review of <sha7>" comment. A new push makes it stale.
+     "Reviewed commit" receipt when it found nothing), or a Gemini review of that commit.
+     A new push makes it stale. Where a repo's config names a "reviewer" workflow, a Gemini
+     review counts only when that workflow's own run on main made it (read from the run's
+     artifact, not from the comment), so a comment from his account can't stand in for one.
   4. Every finding is closed: Codex threads resolved; for Gemini, either "No serious
      problems found." or a later comment starting "Answered:" that names each number.
   5. The body has a "Risk:" line and an "Undo:" line, and the undo works: the merged
      change reverts cleanly (tried in a scratch copy).
   6. It touches nothing on the his-word list: workflow files, the merge rules, keys
      and secrets, money; and it has no "hold" or "needs-his-word" label.
-Pilot: the first 20 merges are labelled auto-merged and he taps fine/bad on each.
-One revert or two "bad" in 20 and this goes back to his word (remove the workflow).
+  7. Where a repo's config sets "review_rounds" (N): once reviews have found problems on N
+     commits, a further fix commit needs his word (no endless review and fix loop).
+Pilot: merges are labelled auto-merged and he taps fine/bad on each (20 in the test repos,
+about 60 in Stage Spaces, his "ye sall 9", 14 Dec). One revert or two "bad" and this goes
+back to his word (remove the workflow).
 
     python3 merge_gate.py                 # in GitHub Actions: check every open PR, merge the ready ones
     DRY=1 python3 merge_gate.py           # say what it would do
@@ -34,7 +39,7 @@ import tempfile
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 OTHER_LAB = {"chatgpt-codex-connector[bot]", "chatgpt-codex-connector"}
 HIS_WORD_PATHS = re.compile(
-    r"^(\.github/|ci/|.*merge_gate\.py$|MERGING\.md$|(.*/)?decided\.md$)"
+    r"^(\.github/|ci/|.*merge_gate\.py$|.*other_lab_review\.py$|.*\.workflow\.yml$|MERGING\.md$|(.*/)?decided\.md$)"
     r"|(^|/)(\.env[^/]*|.*secret[^/]*|.*credential[^/]*|.*\.pem|.*\.key)$"
     r"|(^|/)[^/]*(billing|payment|stripe|invoice|pricing|spend)[^/]*(/|$)", re.IGNORECASE)
 HOLD_LABELS = {"hold", "needs-his-word"}
@@ -43,7 +48,8 @@ SELF_CHECKS = {"merge-gate"}
 # A repo can add its own rules in .github/merge-gate.json on main (read from the checkout of main,
 # never from the PR): "his_word" more path patterns that need his word; "needs_line" a body line a PR
 # must carry when it touches some paths, e.g. a test run only a machine can do; "also_push" branches
-# moved to the merge commit after a merge (fast-forward only).
+# moved to the merge commit after a merge (fast-forward only); "reviewer" the workflow whose runs
+# alone count as a Gemini review (rule 3); "review_rounds" the cap on review rounds (rule 7).
 CONFIG_FILE = os.path.join(".github", "merge-gate.json")
 
 
@@ -52,7 +58,7 @@ def load_config(path=CONFIG_FILE):
         return {}
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why"}
+    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why", "reviewer", "review_rounds"}
     if unknown:
         raise RuntimeError(f"unknown keys in {path}: {sorted(unknown)}")
     return cfg
@@ -63,6 +69,14 @@ def gh(*args, raw=False):
     if r.returncode:
         raise RuntimeError(f"gh api {args[0]}: {r.stderr.strip()[:200]}")
     return r.stdout if raw else json.loads(r.stdout or "null")
+
+
+def gh_bytes(path):
+    """A binary download (an artifact's zip); gh follows the redirect to storage."""
+    r = subprocess.run(["gh", "api", path], capture_output=True, check=False)
+    if r.returncode:
+        raise RuntimeError(f"gh api {path}: {r.stderr.decode(errors='replace').strip()[:200]}")
+    return r.stdout
 
 
 def gh_all(path, key=None):
@@ -94,27 +108,111 @@ def codex_receipt(comments, head):
     return False
 
 
-def gemini_state(comments, head, owner):
-    """(covered, open_findings) from the Gemini comments on the head commit.
-    Only comments by the repo owner's account count (the review runner posts as him),
-    so nobody else can fake a review or an answer. A review of a cut diff doesn't cover."""
-    comments = [c for c in comments if c.get("user", {}).get("login") == owner]
-    mine = [c for c in comments if c["body"].startswith(f"Gemini review of {head[:7]}")]
+GEMINI_MARK = "Gemini review"
+REVIEW_BOT = "github-actions[bot]"
+REVIEW_ARTIFACT = "other-lab-reviews"
+# Runs that only main's copy of a workflow can make: a branch can't add a schedule, and a manual
+# run from a branch shows that branch. push and pull_request runs can come from a branch's edit.
+TRUSTED_EVENTS = {"schedule", "workflow_dispatch"}
+
+
+def gemini_from_comments(comments, owner):
+    """Gemini reviews as posted from the owner's account (repos with no "reviewer" workflow).
+    Each: {"head": sha7, "findings": the finding numbers ([] when clean, None when unreadable),
+    "cut": bool, "at": time}."""
+    out = []
+    for c in comments:
+        if c.get("user", {}).get("login") != owner:
+            continue
+        m = re.match(rf"{GEMINI_MARK} of ([0-9a-f]{{7,40}})", c["body"])
+        if not m:
+            continue
+        n = sorted({int(x) for x in re.findall(r"^(\d+)\. \*\*", c["body"], re.MULTILINE)})
+        clean = "No serious problems found." in c["body"]
+        out.append({"head": m.group(1), "findings": [] if clean else (n or None),
+                    "cut": "only the first part was reviewed" in c["body"], "at": c["created_at"]})
+    return out
+
+
+def run_is_trusted(run, workflow, default_branch):
+    """True when a run is main's copy of the review workflow, finished green."""
+    return (run.get("path") == workflow and run.get("event") in TRUSTED_EVENTS
+            and run.get("head_branch") == default_branch and run.get("conclusion") == "success")
+
+
+def gemini_from_runs(comments, number, workflow, default_branch):
+    """Gemini reviews of PR <number> made by the review workflow's own runs.
+    The bot's comment only says which run to read; what counts is that run's artifact, which no
+    other run (a branch's edited copy of a workflow included) can write into."""
+    import io
+    import zipfile
+    runs = {}
+    for c in comments:
+        if c.get("user", {}).get("login") == REVIEW_BOT and c["body"].startswith(GEMINI_MARK):
+            for x in re.findall(rf"^Run: https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)", c["body"], re.MULTILINE):
+                runs.setdefault(int(x), []).append(c)
+    out = []
+    for rid in sorted(runs):
+        try:
+            run = gh(f"repos/{REPO}/actions/runs/{rid}")
+        except RuntimeError:
+            continue  # a deleted run counts as no review, and doesn't stop the gate
+        if not run_is_trusted(run, workflow, default_branch):
+            continue
+        for art in gh(f"repos/{REPO}/actions/runs/{rid}/artifacts")["artifacts"]:
+            if art["name"] != REVIEW_ARTIFACT:
+                continue
+            if art.get("expired"):  # fail closed: the review is gone, so it covers nothing but still counts as a round
+                for c in runs[rid]:
+                    m = re.match(rf"{GEMINI_MARK} of ([0-9a-f]{{7,40}})", c["body"])
+                    out.append({"head": m.group(1) if m else "", "findings": None, "cut": True, "at": c["created_at"]})
+                continue
+            with zipfile.ZipFile(io.BytesIO(gh_bytes(f"repos/{REPO}/actions/artifacts/{art['id']}/zip"))) as z:
+                got = json.loads(z.read("reviews.json"))
+            out += [{"head": r["head"], "findings": list(range(1, r["findings"] + 1)) if isinstance(r["findings"], int)
+                     else r["findings"], "cut": r["cut"], "at": r["at"]} for r in got if r.get("pr") == number]
+    return out
+
+
+def review_state(reviews, comments, head, owner):
+    """(covered, open_findings) for the head commit from a list of Gemini reviews.
+    A review of a cut diff doesn't cover. Findings close with a later "Answered:" comment from the
+    owner's account (the writer answers) whose first line names each number."""
+    mine = [r for r in reviews if r["head"][:7] == head[:7]]
     if not mine:
         return False, None
-    review = mine[-1]
-    if "only the first part was reviewed" in review["body"]:
+    review = max(mine, key=lambda r: r["at"])
+    if review["cut"]:
         return False, None
-    if "No serious problems found." in review["body"]:
+    if review["findings"] == []:
         return True, []
-    numbers = {int(n) for n in re.findall(r"^(\d+)\. \*\*", review["body"], re.MULTILINE)}
-    if not numbers:
+    if review["findings"] is None:
         return True, ["unreadable review"]  # findings in a form we can't count stay open
-    later = [c for c in comments if c["created_at"] > review["created_at"] and c["body"].startswith("Answered:")]
+    numbers = set(review["findings"])
     answered = set()
-    for c in later:
-        answered |= {int(n) for n in re.findall(r"\b(\d+)\b", c["body"].split("\n", 1)[0])}  # first line only
+    for c in comments:
+        if c.get("user", {}).get("login") == owner and c["created_at"] > review["at"] and c["body"].startswith("Answered:"):
+            answered |= {int(n) for n in re.findall(r"\b(\d+)\b", c["body"].split("\n", 1)[0])}  # first line only
     return True, sorted(numbers - answered)
+
+
+def gemini_state(comments, head, owner):
+    """(covered, open_findings) from Gemini comments posted from the owner's account."""
+    return review_state(gemini_from_comments(comments, owner), comments, head, owner)
+
+
+def problem_rounds(gemini_reviews, codex_reviews):
+    """The commits on which a review found problems (Codex leaves a review only when it has some;
+    a clean run leaves a receipt comment). Each is one round of review and fix."""
+    shas = {r["head"][:7] for r in gemini_reviews if r["findings"] != [] and r["head"]}
+    shas |= {r["commit_id"][:7] for r in codex_reviews if r.get("commit_id") and r["state"] in ("COMMENTED", "CHANGES_REQUESTED")}
+    return sorted(shas)
+
+
+def over_round_cap(rounds, head, cap):
+    """True when the head would start a review round past the cap: N rounds already found problems
+    and the head is a new commit after them (answering the last round's findings stays allowed)."""
+    return bool(cap) and (len(rounds) > cap or (len(rounds) == cap and head[:7] not in rounds))
 
 
 def decide(pr, facts):
@@ -152,6 +250,9 @@ def decide(pr, facts):
     if not re.search(r"^\s*Undo:", body, re.MULTILINE):
         no.append("no Undo: line")
     cfg = facts.get("config") or {}
+    if over_round_cap(facts.get("problem_rounds", []), facts.get("head", ""), cfg.get("review_rounds")):
+        no.append(f"review cap: reviews found problems on {len(facts['problem_rounds'])} commits, "
+                  f"the most is {cfg['review_rounds']}; a further round needs his word")
     extra = [re.compile(p) for p in cfg.get("his_word", [])]
     his = [f for f in facts["files"] if HIS_WORD_PATHS.search(f) or any(x.search(f) for x in extra)]
     if his:
@@ -169,7 +270,7 @@ def decide(pr, facts):
     return no
 
 
-def gather(pr, default_branch):
+def gather(pr, default_branch, cfg=None):
     n, head = pr["number"], pr["head"]["sha"]
     cmp = gh(f"repos/{REPO}/compare/{default_branch}...{head}")
     runs = gh_all(f"repos/{REPO}/commits/{head}/check-runs", "check_runs")
@@ -209,7 +310,11 @@ def gather(pr, default_branch):
         if not threads["pageInfo"]["hasNextPage"]:
             break
         cursor = threads["pageInfo"]["endCursor"]
-    gem_on, gem_open = gemini_state(comments, head, REPO.split("/")[0])
+    if (cfg or {}).get("reviewer"):
+        gem_reviews = gemini_from_runs(comments, n, cfg["reviewer"], default_branch)
+    else:
+        gem_reviews = gemini_from_comments(comments, owner)
+    gem_on, gem_open = review_state(gem_reviews, comments, head, owner)
     files = []
     for f in gh_all(f"repos/{REPO}/pulls/{n}/files"):
         files.append(f["filename"])
@@ -218,7 +323,8 @@ def gather(pr, default_branch):
     return {"default_branch": default_branch, "head": head, "behind_by": cmp["behind_by"], "checks": checks,
             "codex_on_head": codex, "codex_open_threads": open_threads,
             "codex_changes_requested": latest == "CHANGES_REQUESTED",
-            "gemini_on_head": gem_on, "gemini_open": gem_open or [], "files": files}
+            "gemini_on_head": gem_on, "gemini_open": gem_open or [], "files": files,
+            "problem_rounds": problem_rounds(gem_reviews, codex_reviews)}
 
 
 def undo_works(pr, default_branch):
@@ -289,7 +395,7 @@ def main():
 
 
 def one(pr, default_branch, stop, cfg=None):
-    facts = gather(pr, default_branch)
+    facts = gather(pr, default_branch, cfg)
     facts["pilot_stopped"] = stop
     facts["config"] = cfg or {}
     reasons = decide(pr, facts)
