@@ -2,8 +2,9 @@
 """Merge rules as code (his card, 14 Dec 2026: "Rules, merge at once").
 
 A pull request merges itself, with no word from him, only when every rule passes:
-  1. Ready (not a draft), targets the default branch, and holds all of main
-     (so the CI that ran on it is the CI of what lands).
+  1. Ready (not a draft) and targets the default branch. It holds all of main (so the CI that
+     ran on it is the CI of what lands), or, when main moved on, main changed none of the files
+     the PR changes and main's own CI is green (behind-main stalled most clean PRs, 14 Dec).
   2. CI finished green on the head commit.
   3. Codex (GPT, another lab) reviewed the head commit: its GitHub review, or its "Reviewed
      commit" receipt when it found nothing. A new push makes it stale. Only Codex counts (his
@@ -17,9 +18,14 @@ A pull request merges itself, with no word from him, only when every rule passes
      and secrets, money; and it has no "hold" or "needs-his-word" label.
   7. Where a repo's config sets "review_rounds" (N): once Codex has found problems on N
      commits, a further fix commit needs his word (no endless review and fix loop).
+Stall alert (his ask, 14 Dec, after two clean PRs sat 11 hours): a PR that is ready by signals
+read apart from the rules above (not a draft, no hold, CI green, Codex clean on the head) and
+still waits after "stall_hours" (default 2) for a reason no person owns gets the label
+merge-stalled and one comment that names him, per head commit.
 Pilot: merges are labelled auto-merged and he taps fine/bad on each (20 in the test repos,
 about 60 in Stage Spaces, his "ye sall 9", 14 Dec). One revert or two "bad" and this goes
-back to his word (remove the workflow).
+back to his word (remove the workflow). The tap: a thumbs up or down on the PR itself or on
+the gate's "Merged by the merge rules" comment (a pilot-fine or pilot-bad label still counts).
 
     python3 merge_gate.py                 # in GitHub Actions: check every open PR, merge the ready ones
     DRY=1 python3 merge_gate.py           # say what it would do
@@ -44,11 +50,15 @@ HIS_WORD_PATHS = re.compile(
 HOLD_LABELS = {"hold", "needs-his-word"}
 GREEN = {"success", "skipped", "neutral"}  # but at least one check must be a real success
 SELF_CHECKS = {"merge-gate"}
+STALL_LABEL = "merge-stalled"
+STALL_HOURS = 2
+# Reasons a person owns: a stall alert for these would be noise (his word, a label, a pasted line).
+PERSON_OWNED = ("draft", "his word", "label ", "pilot stopped", "review cap", "no Risk", "no Undo", "touches ", "targets ")
 # A repo can add its own rules in .github/merge-gate.json on main (read from the checkout of main,
 # never from the PR): "his_word" more path patterns that need his word; "needs_line" a body line a PR
 # must carry when it touches some paths, e.g. a test run only a machine can do; "also_push" branches
 # moved to the merge commit after a merge (fast-forward only); "review_rounds" the cap on review
-# rounds (rule 7).
+# rounds (rule 7); "stall_hours" how long a ready PR may wait before the stall alert.
 CONFIG_FILE = os.path.join(".github", "merge-gate.json")
 
 
@@ -57,14 +67,14 @@ def load_config(path=CONFIG_FILE):
         return {}
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why", "review_rounds"}
+    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why", "review_rounds", "stall_hours"}
     if unknown:
         raise RuntimeError(f"unknown keys in {path}: {sorted(unknown)}")
     return cfg
 
 
 def gh(*args, raw=False):
-    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, check=False)
+    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, encoding="utf-8", check=False)
     if r.returncode:
         raise RuntimeError(f"gh api {args[0]}: {r.stderr.strip()[:200]}")
     return r.stdout if raw else json.loads(r.stdout or "null")
@@ -84,20 +94,37 @@ def gh_all(path, key=None):
         page += 1
 
 
-def codex_receipt(comments, head):
-    """True when Codex's own receipt comment names the head commit.
+def codex_clean_at(comments, head):
+    """When Codex said the head commit is clean, from its own comments ("" if it hasn't).
 
-    A clean Codex run leaves no review, only an issue comment with a
-    codex-review-receipt marker and "Reviewed commit: `<sha prefix>`".
+    A clean Codex run leaves no review. It leaves one of two comments:
+    - a receipt: codex-review-receipt marker and "Reviewed commit: `<sha prefix>`";
+    - its review summary, one comment it edits in place: a codex-review-state:v1 JSON line whose
+      code_review names the commit, "completed", and no unresolved findings. A review started by
+      marking the draft ready leaves only this one (claude-skills#25 waited 11 hours on it).
     Findings still come as review threads, which block on their own.
     """
     for c in comments:
-        if c["user"]["login"] not in OTHER_LAB or "codex-review-receipt" not in c["body"]:
+        if c["user"]["login"] not in OTHER_LAB:
             continue
-        m = re.search(r"Reviewed commit:\**\s*`([0-9a-f]{7,40})`", c["body"])
-        if m and head.startswith(m.group(1)):
-            return True
-    return False
+        if "codex-review-receipt" in c["body"]:
+            m = re.search(r"Reviewed commit:\**\s*`([0-9a-f]{7,40})`", c["body"])
+            if m and head.startswith(m.group(1)):
+                return c.get("created_at") or "?"
+        m = re.search(r"<!-- codex-review-state:v1 (.*?) -->", c["body"])
+        if m:
+            try:
+                st = json.loads(m.group(1))["code_review"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if (st.get("commit_sha") == head and st.get("status") == "completed"
+                    and st.get("has_unresolved_findings") is False):
+                return c.get("updated_at") or c.get("created_at") or "?"
+    return ""
+
+
+def codex_receipt(comments, head):
+    return bool(codex_clean_at(comments, head))
 
 
 def problem_rounds(codex_reviews):
@@ -121,7 +148,14 @@ def decide(pr, facts):
     if pr["base"]["ref"] != facts["default_branch"]:
         no.append(f"targets {pr['base']['ref']}, not {facts['default_branch']}")
     if facts["behind_by"] > 0:
-        no.append(f"behind main by {facts['behind_by']} commit(s)")
+        main_files = facts.get("main_files")
+        both = sorted(set(facts["files"]) & set(main_files or []))
+        if main_files is None:
+            no.append(f"behind main by {facts['behind_by']} commit(s), and main's changes can't be read")
+        elif both:
+            no.append(f"behind main by {facts['behind_by']} commit(s) that also change {', '.join(both[:3])}")
+        elif not facts.get("main_green"):
+            no.append(f"behind main by {facts['behind_by']} commit(s), and main's CI is not green")
     if not facts["checks"]:
         no.append("no CI ran on the head commit")
     pending = [n for n, c in facts["checks"].items() if c is None]
@@ -166,24 +200,52 @@ def decide(pr, facts):
     return no
 
 
-def gather(pr, default_branch):
-    n, head = pr["number"], pr["head"]["sha"]
-    cmp = gh(f"repos/{REPO}/compare/{default_branch}...{head}")
-    runs = gh_all(f"repos/{REPO}/commits/{head}/check-runs", "check_runs")
-    checks = {}
+def ci_results(sha):
+    """Every check run and classic commit status on one commit: {name: conclusion, or None while
+    running}, and when the check runs finished. The gate's own run doesn't count."""
+    runs = gh_all(f"repos/{REPO}/commits/{sha}/check-runs", "check_runs")
+    checks, done_at = {}, []
     # Same name twice (two workflows, or a re-run): keep the newest run of each name.
     for r in sorted(runs, key=lambda r: r["id"]):
         if r["name"] in SELF_CHECKS:
             continue
         checks[r["name"]] = r["conclusion"] if r["status"] == "completed" else None
+        if r.get("completed_at"):
+            done_at.append(r["completed_at"])
     # Classic commit statuses too, not only check runs.
-    for st in gh(f"repos/{REPO}/commits/{head}/status")["statuses"]:
+    for st in gh(f"repos/{REPO}/commits/{sha}/status")["statuses"]:
         checks[f"status:{st['context']}"] = {"success": "success", "pending": None}.get(st["state"], st["state"])
+    return checks, done_at
+
+
+def ci_green(checks):
+    """Finished, nothing failed, and at least one real success (the same test decide() makes)."""
+    return (bool(checks) and all(c is not None and c in GREEN for c in checks.values())
+            and "success" in checks.values())
+
+
+def gather(pr, default_branch):
+    n, head = pr["number"], pr["head"]["sha"]
+    cmp = gh(f"repos/{REPO}/compare/{default_branch}...{head}")
+    main_files, main_green = [], True
+    if cmp["behind_by"] > 0:
+        # What main changed since this PR branched off, and whether main's own CI passes.
+        moved = gh(f"repos/{REPO}/compare/{cmp['merge_base_commit']['sha']}...{default_branch}")
+        main_files = None if len(moved.get("files", [])) >= 300 else [  # GitHub lists 300 at most
+            x for f in moved["files"] for x in (f["filename"], f.get("previous_filename")) if x]
+        main_green = ci_green(ci_results(gh(f"repos/{REPO}/commits/{default_branch}")["sha"])[0])
+    checks, done_at = ci_results(head)
     reviews = gh_all(f"repos/{REPO}/pulls/{n}/reviews")
     comments = gh_all(f"repos/{REPO}/issues/{n}/comments")
     codex_reviews = [r for r in reviews if r["user"]["login"] in OTHER_LAB]
-    codex = any(r.get("commit_id") == head and r["state"] in ("COMMENTED", "APPROVED") for r in codex_reviews)
-    codex = codex or codex_receipt(comments, head)
+    on_head = [r for r in codex_reviews if r.get("commit_id") == head and r["state"] in ("COMMENTED", "APPROVED")]
+    clean_at = on_head[-1].get("submitted_at", "?") if on_head else codex_clean_at(comments, head)
+    codex = bool(clean_at)
+    # Codex's thumbs up on the PR (all its reviews done, no findings), newer than the head commit:
+    # a second sign of a clean review, used only by the stall alert.
+    pushed = gh(f"repos/{REPO}/commits/{head}")["commit"]["committer"]["date"]
+    thumbs = [t["created_at"] for t in gh_all(f"repos/{REPO}/issues/{n}/reactions")
+              if t["user"]["login"] in OTHER_LAB and t["content"] == "+1" and t["created_at"] > pushed]
     latest = codex_reviews[-1]["state"] if codex_reviews else ""
     # Open Codex threads block whatever commit they were on, and whoever reviewed the head.
     owner, name = REPO.split("/")
@@ -195,7 +257,7 @@ def gather(pr, default_branch):
         args = ["gh", "api", "graphql", "-f", f"query={q}", "-f", f"o={owner}", "-f", f"r={name}", "-F", f"n={n}"]
         if cursor:
             args += ["-f", f"c={cursor}"]
-        d = json.loads(subprocess.run(args, capture_output=True, text=True, check=False).stdout or "{}")
+        d = json.loads(subprocess.run(args, capture_output=True, text=True, encoding="utf-8", check=False).stdout or "{}")
         if "data" not in d:  # fail closed: unreadable threads mean the PR waits
             raise RuntimeError(f"can't read review threads: {str(d.get('errors', d))[:150]}")
         threads = d["data"]["repository"]["pullRequest"]["reviewThreads"]
@@ -212,7 +274,10 @@ def gather(pr, default_branch):
         if f.get("previous_filename"):  # a rename away from a protected path counts too
             files.append(f["previous_filename"])
     return {"default_branch": default_branch, "head": head, "behind_by": cmp["behind_by"], "checks": checks,
+            "main_files": main_files, "main_green": main_green,
             "codex_on_head": codex, "codex_open_threads": open_threads,
+            "codex_clean_at": clean_at, "codex_thumbs_at": max(thumbs) if thumbs else "",
+            "ci_done_at": max(done_at) if done_at else "", "comments": comments,
             "codex_changes_requested": latest == "CHANGES_REQUESTED",
             "files": files, "problem_rounds": problem_rounds(codex_reviews)}
 
@@ -223,9 +288,9 @@ def undo_works(pr, default_branch):
     the squash applies, is not empty, and the revert leaves main exactly as it was."""
     with tempfile.TemporaryDirectory() as d:
         token = os.environ.get("GH_TOKEN") or subprocess.run(
-            ["gh", "auth", "token"], capture_output=True, text=True, check=False).stdout.strip()
+            ["gh", "auth", "token"], capture_output=True, text=True, encoding="utf-8", check=False).stdout.strip()
         url = f"https://x-access-token:{token}@github.com/{REPO}.git"
-        run = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, check=False)
+        run = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, encoding="utf-8", check=False)
         subprocess.run(["git", "clone", "-q", "--no-tags", url, d], capture_output=True, check=False)
         run("fetch", "-q", "origin", f"pull/{pr['number']}/head:pr")
         run("checkout", "-q", default_branch)
@@ -247,7 +312,7 @@ def pilot_stop(default_branch="main"):
     "This reverts commit <sha>" for an auto-merged PR's merge commit, or is titled
     Revert "<that PR's title>", counts as well as a `reverted` label."""
     merged = gh_all(f"repos/{REPO}/issues?state=closed&labels=auto-merged")
-    bad = sum(1 for i in merged if any(lb["name"] == "pilot-bad" for lb in i["labels"]))
+    bad = sum(1 for i in merged if pilot_mark(i, read_taps(i["number"])) == "bad")
     reverted = sum(1 for i in merged if any(lb["name"] == "reverted" for lb in i["labels"]))
     if merged and not reverted:
         prs = [gh(f"repos/{REPO}/pulls/{i['number']}") for i in merged]
@@ -257,6 +322,55 @@ def pilot_stop(default_branch="main"):
     if reverted >= 1 or bad >= 2:
         return f"pilot stopped: {reverted} reverted, {bad} marked bad; merges need his word again"
     return ""
+
+
+def read_taps(n):
+    """Reactions on the PR and on the gate's merge comment: where his fine/bad tap lands."""
+    taps = gh_all(f"repos/{REPO}/issues/{n}/reactions")
+    for c in gh_all(f"repos/{REPO}/issues/{n}/comments"):
+        if c["user"]["login"] == "github-actions[bot]" and c["body"].startswith("Merged by the merge rules"):
+            taps += gh_all(f"repos/{REPO}/issues/comments/{c['id']}/reactions")
+    return taps
+
+
+def pilot_mark(issue, taps, owner=None):
+    """'bad', 'fine' or '' for one auto-merged PR. A label counts, and so does a thumbs down or up
+    from the repo owner on the PR or on the gate's merge comment (one tap on his phone). Bad wins."""
+    owner = owner or REPO.split("/")[0]
+    labels = {lb["name"] for lb in issue.get("labels", [])}
+    mine = {t["content"] for t in taps if t["user"]["login"] == owner}
+    if "pilot-bad" in labels or "-1" in mine:
+        return "bad"
+    if "pilot-fine" in labels or "+1" in mine:
+        return "fine"
+    return ""
+
+
+def stalled(pr, facts, reasons, now, hours=STALL_HOURS):
+    """The stall alert's test, read apart from decide(): the PR looks ready (not a draft, no hold
+    label, every check finished green, Codex clean on the head: its comment or its thumbs up after
+    the head commit), has looked ready for `hours`, and every reason it still waits is one no person
+    owns. Returns how long it has looked ready, in hours, or 0."""
+    if pr["draft"] or HOLD_LABELS & {l["name"] for l in pr.get("labels", [])}:
+        return 0
+    checks = facts["checks"]
+    if not checks or any(c is None or c not in GREEN for c in checks.values()):
+        return 0
+    codex_at = facts.get("codex_clean_at") or facts.get("codex_thumbs_at") or ""
+    if not codex_at or facts.get("codex_open_threads"):
+        return 0
+    if not reasons or any(any(w in r for w in PERSON_OWNED) for r in reasons):
+        return 0
+    since = max([codex_at] + [t for t in [facts.get("ci_done_at")] if t])
+    if since == "?":
+        return 0
+    age = (now - _ts(since)).total_seconds() / 3600
+    return round(age, 1) if age >= hours else 0
+
+
+def _ts(s):
+    import datetime as dt
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
 
 
 def count_reverts(prs, messages):
@@ -284,6 +398,30 @@ def main():
             print(f"#{pr['number']}: error, left alone: {e}")
 
 
+def alert_stall(pr, reasons, hours, comments):
+    """Label it merge-stalled and say so once per head commit, naming the owner so his phone hears."""
+    n, sha = pr["number"], pr["head"]["sha"]
+    print(f"::warning::#{n} looks ready for {hours}h but the gate holds it: {'; '.join(reasons)}")
+    if os.environ.get("DRY"):
+        return
+    gh(f"repos/{REPO}/issues/{n}/labels", "-f", f"labels[]={STALL_LABEL}")
+    mark = f"<!-- merge-gate-stall:{sha} -->"
+    if any(mark in c["body"] for c in comments):
+        return
+    owner = REPO.split("/")[0]
+    gh(f"repos/{REPO}/issues/{n}/comments", "-f", "body=" + f"{mark}\n@{owner} Merge gate stall: CI is green and "
+       f"Codex is clean on {sha[:7]}, and this PR has looked ready for {hours} hours, but the gate still holds it: "
+       f"{'; '.join(reasons)}. Nobody owns that reason, so the gate or the PR needs a fix."
+       "\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_")
+
+
+def clear_stall(pr):
+    """Take merge-stalled off a PR that no longer qualifies (new head, CI failing, a hold), so the
+    label never stands for a state that has passed. The per-head comment stays, for dedup."""
+    if STALL_LABEL in {l["name"] for l in pr.get("labels", [])} and not os.environ.get("DRY"):
+        gh(f"repos/{REPO}/issues/{pr['number']}/labels/{STALL_LABEL}", "-X", "DELETE")
+
+
 def one(pr, default_branch, stop, cfg=None):
     facts = gather(pr, default_branch)
     facts["pilot_stopped"] = stop
@@ -295,6 +433,13 @@ def one(pr, default_branch, stop, cfg=None):
     tag = f"#{pr['number']}"
     if reasons:
         print(f"{tag}: waits: {'; '.join(reasons)}")
+        import datetime as dt
+        hours = stalled(pr, facts, reasons, dt.datetime.now(dt.timezone.utc),
+                        facts["config"].get("stall_hours", STALL_HOURS))
+        if hours:
+            alert_stall(pr, reasons, hours, facts["comments"])
+        else:
+            clear_stall(pr)
         return
     if os.environ.get("DRY"):
         print(f"{tag}: would merge")
@@ -310,7 +455,8 @@ def one(pr, default_branch, stop, cfg=None):
     gh(f"repos/{REPO}/issues/{pr['number']}/comments", "-f", "body=" +
        f"Merged by the merge rules (his pick, 14 Dec): CI green on {pr['head']['sha'][:7]}, Codex review "
        "of that commit with every finding closed, Risk and Undo lines present, revert tried and clean, "
-       "nothing on the his-word list.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_")
+       "nothing on the his-word list.\n\nPilot: tap 👍 on this comment if the merge was fine, 👎 if it was bad."
+       "\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_")
     print(f"{tag}: merged")
 
 
