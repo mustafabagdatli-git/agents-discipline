@@ -19,7 +19,7 @@ A pull request merges itself, with no word from him, only when every rule passes
   7. Where a repo's config sets "review_rounds" (N): once Codex has found problems on N
      commits, a further fix commit needs his word (no endless review and fix loop).
 Stall alert (his ask, 14 Dec, after two clean PRs sat 11 hours): a PR that is ready by signals
-read apart from the rules above (not a draft, no hold, CI green, Codex clean on the head) and
+read apart from the rules above (not a draft, no hold, CI green, Codex clean on the head commit) and
 still waits after "stall_hours" (default 2) for a reason no person owns gets the label
 merge-stalled and one comment that names him, per head commit.
 Pilot: merges are labelled auto-merged and he taps fine/bad on each (20 in the test repos,
@@ -272,11 +272,6 @@ def gather(pr, default_branch):
     on_head = [r for r in codex_reviews if r.get("commit_id") == head and r["state"] in ("COMMENTED", "APPROVED")]
     clean_at = on_head[-1].get("submitted_at", "?") if on_head else codex_clean_at(comments, head)
     codex = bool(clean_at)
-    # Codex's thumbs up on the PR (all its reviews done, no findings), newer than the head commit:
-    # a second sign of a clean review, used only by the stall alert.
-    pushed = gh(f"repos/{REPO}/commits/{head}")["commit"]["committer"]["date"]
-    thumbs = [t["created_at"] for t in gh_all(f"repos/{REPO}/issues/{n}/reactions")
-              if t["user"]["login"] in OTHER_LAB and t["content"] == "+1" and t["created_at"] > pushed]
     latest = codex_reviews[-1]["state"] if codex_reviews else ""
     # Open Codex threads block whatever commit they were on, and whoever reviewed the head.
     owner, name = REPO.split("/")
@@ -307,7 +302,7 @@ def gather(pr, default_branch):
     return {"default_branch": default_branch, "head": head, "behind_by": cmp["behind_by"], "checks": checks,
             "main_files": main_files, "main_green": main_green,
             "codex_on_head": codex, "codex_open_threads": open_threads,
-            "codex_clean_at": clean_at, "codex_thumbs_at": max(thumbs) if thumbs else "",
+            "codex_clean_at": clean_at,
             "ci_done_at": max(done_at) if done_at else "", "comments": comments,
             "codex_changes_requested": latest == "CHANGES_REQUESTED",
             "files": files, "problem_rounds": problem_rounds(codex_reviews)}
@@ -379,15 +374,14 @@ def pilot_mark(issue, taps, owner=None):
 
 def stalled(pr, facts, reasons, now, hours=STALL_HOURS):
     """The stall alert's test, read apart from decide(): the PR looks ready (not a draft, no hold
-    label, every check finished green, Codex clean on the head: its comment or its thumbs up after
-    the head commit), has looked ready for `hours`, and every reason it still waits is one no person
+    label, every check finished green, Codex clean on the head commit by name), has looked ready for `hours`, and every reason it still waits is one no person
     owns. Returns how long it has looked ready, in hours, or 0."""
     if pr["draft"] or HOLD_LABELS & {l["name"] for l in pr.get("labels", [])}:
         return 0
     checks = facts["checks"]
     if not checks or any(c is None or c not in GREEN for c in checks.values()):
         return 0
-    codex_at = facts.get("codex_clean_at") or facts.get("codex_thumbs_at") or ""
+    codex_at = facts.get("codex_clean_at") or ""
     if not codex_at or facts.get("codex_open_threads"):
         return 0
     if not reasons or any(any(w in r for w in PERSON_OWNED) for r in reasons):
