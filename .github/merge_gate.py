@@ -379,7 +379,7 @@ def stalled(pr, facts, reasons, now, hours=STALL_HOURS):
     if pr["draft"] or HOLD_LABELS & {l["name"] for l in pr.get("labels", [])}:
         return 0
     checks = facts["checks"]
-    if not checks or any(c is None or c not in GREEN for c in checks.values()):
+    if not ci_green(checks):  # the merge rule's test: finished, nothing failed, one real success
         return 0
     codex_at = facts.get("codex_clean_at") or ""
     if not codex_at or facts.get("codex_open_threads"):
