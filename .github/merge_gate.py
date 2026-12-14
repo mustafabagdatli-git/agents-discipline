@@ -250,7 +250,7 @@ def count_reverts(prs, messages):
     hit = 0
     for p in prs:
         sha, title = p.get("merge_commit_sha") or "", p.get("title") or ""
-        if any((sha and f"This reverts commit {sha}" in m) or m.startswith(f'Revert "{title}') for m in messages):
+        if any((sha and f"This reverts commit {sha}" in m) or m.startswith(f'Revert "{title}"') for m in messages):
             hit += 1
     return hit
 
