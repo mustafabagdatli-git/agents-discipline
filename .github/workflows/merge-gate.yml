@@ -1,0 +1,26 @@
+# Merge rules as code (his pick, 14 Dec 2026). Copied into each test repo as
+# .github/workflows/merge-gate.yml; the source is claude-extras/system-watch/.
+# Checks every open PR and merges the ones that pass every rule in .github/merge_gate.py.
+# Only triggers that run the workflow from main (never from a PR's own copy), so a PR
+# cannot change the rules or this file to merge itself.
+# Turn it off: delete this file (that change itself needs his word).
+name: merge-gate
+on:
+  schedule: [{cron: "23 * * * *"}]
+  issue_comment: {types: [created]}
+  workflow_run: {workflows: ["check", "ci", "CI"], types: [completed]}
+  workflow_dispatch: {}
+concurrency: {group: merge-gate, cancel-in-progress: false}
+permissions: {contents: write, pull-requests: write, issues: write, checks: read}
+jobs:
+  merge-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {ref: "${{ github.event.repository.default_branch }}"}
+      - name: Check open PRs against the rules on main
+        run: |
+          if [ -f .github/merge_gate.py ]; then python3 .github/merge_gate.py
+          else echo "The merge rules are not on main yet; nothing merges by rule until they are."; fi
+        env:
+          GH_TOKEN: ${{ github.token }}
