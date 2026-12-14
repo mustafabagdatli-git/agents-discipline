@@ -23,19 +23,24 @@ One revert or two "bad" in 20 and this goes back to his word (remove the workflo
 This file is copied into each test repo as .github/merge_gate.py. The source is
 claude-extras/system-watch/merge_gate.py; the daily watch flags a copy that differs.
 """
-import json, os, re, subprocess, sys, tempfile
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
 
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 OTHER_LAB = {"chatgpt-codex-connector[bot]", "chatgpt-codex-connector"}
 HIS_WORD_PATHS = re.compile(
-    r"^(\.github/|.*merge_gate\.py$|MERGING\.md$)|(^|/)(\.env[^/]*|.*secret[^/]*|.*credential[^/]*|.*\.pem|.*\.key)$", re.I)
+    r"^(\.github/|.*merge_gate\.py$|MERGING\.md$)|(^|/)(\.env[^/]*|.*secret[^/]*|.*credential[^/]*|.*\.pem|.*\.key)$", re.IGNORECASE)
 HOLD_LABELS = {"hold", "needs-his-word"}
 GREEN = {"success", "skipped", "neutral"}
 SELF_CHECKS = {"merge-gate"}
 
 
 def gh(*args, raw=False):
-    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True)
+    r = subprocess.run(["gh", "api", *args], capture_output=True, text=True, check=False)
     if r.returncode:
         raise RuntimeError(f"gh api {args[0]}: {r.stderr.strip()[:200]}")
     return r.stdout if raw else json.loads(r.stdout or "null")
@@ -49,7 +54,7 @@ def gemini_state(comments, head):
     review = mine[-1]
     if "No serious problems found." in review["body"]:
         return True, []
-    numbers = {int(n) for n in re.findall(r"^(\d+)\. \*\*", review["body"], re.M)}
+    numbers = {int(n) for n in re.findall(r"^(\d+)\. \*\*", review["body"], re.MULTILINE)}
     later = [c for c in comments if c["created_at"] > review["created_at"] and c["body"].startswith("Answered:")]
     answered = set()
     for c in later:
@@ -81,9 +86,9 @@ def decide(pr, facts):
     if facts["gemini_on_head"] and facts["gemini_open"]:
         no.append(f"Gemini finding(s) {facts['gemini_open']} not fixed or answered")
     body = pr.get("body") or ""
-    if not re.search(r"^\s*Risk:", body, re.M):
+    if not re.search(r"^\s*Risk:", body, re.MULTILINE):
         no.append("no Risk: line")
-    if not re.search(r"^\s*Undo:", body, re.M):
+    if not re.search(r"^\s*Undo:", body, re.MULTILINE):
         no.append("no Undo: line")
     his = [f for f in facts["files"] if HIS_WORD_PATHS.search(f)]
     if his:
@@ -114,7 +119,7 @@ def gather(pr, default_branch):
         q = ("query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n)"
              "{reviewThreads(first:100){nodes{isResolved comments(first:1){nodes{author{login}}}}}}}}")
         d = json.loads(subprocess.run(["gh", "api", "graphql", "-f", f"query={q}", "-f", f"o={owner}",
-                                       "-f", f"r={name}", "-F", f"n={n}"], capture_output=True, text=True).stdout)
+                                       "-f", f"r={name}", "-F", f"n={n}"], capture_output=True, text=True, check=False).stdout)
         for t in d["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]:
             who = (t["comments"]["nodes"] or [{}])[0].get("author", {}).get("login", "")
             if not t["isResolved"] and who.startswith("chatgpt-codex-connector"):
@@ -130,8 +135,8 @@ def undo_works(pr, default_branch):
     """Squash the PR onto main in a scratch clone, then revert it. True if both apply cleanly."""
     with tempfile.TemporaryDirectory() as d:
         url = f"https://x-access-token:{os.environ['GH_TOKEN']}@github.com/{REPO}.git"
-        run = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True)
-        subprocess.run(["git", "clone", "-q", "--no-tags", url, d], capture_output=True)
+        run = lambda *a: subprocess.run(["git", "-C", d, *a], capture_output=True, text=True, check=False)
+        subprocess.run(["git", "clone", "-q", "--no-tags", url, d], capture_output=True, check=False)
         run("fetch", "-q", "origin", f"pull/{pr['number']}/head:pr")
         run("checkout", "-q", default_branch)
         if run("merge", "--squash", "pr").returncode:
