@@ -5,18 +5,17 @@ A pull request merges itself, with no word from him, only when every rule passes
   1. Ready (not a draft), targets the default branch, and holds all of main
      (so the CI that ran on it is the CI of what lands).
   2. CI finished green on the head commit.
-  3. A review from another lab covers the head commit: Codex's GitHub review (or its
-     "Reviewed commit" receipt when it found nothing), or a Gemini review of that commit.
-     A new push makes it stale. Where a repo's config names a "reviewer" workflow, a Gemini
-     review counts only when that workflow's own run on main made it (read from the run's
-     artifact, not from the comment), so a comment from his account can't stand in for one.
-  4. Every finding is closed: Codex threads resolved; for Gemini, either "No serious
-     problems found." or a later comment starting "Answered:" that names each number.
+  3. Codex (GPT, another lab) reviewed the head commit: its GitHub review, or its "Reviewed
+     commit" receipt when it found nothing. A new push makes it stale. Only Codex counts (his
+     "yes to all", 14 Dec, reviewer test): it posts as its own GitHub app, so no comment from
+     his account can stand in for it. A fresh Claude review (claude_review.py) runs beside
+     it and only informs; this file never reads it.
+  4. Every Codex finding is closed: its threads resolved, and no "changes requested".
   5. The body has a "Risk:" line and an "Undo:" line, and the undo works: the merged
      change reverts cleanly (tried in a scratch copy).
   6. It touches nothing on the his-word list: workflow files, the merge rules, keys
      and secrets, money; and it has no "hold" or "needs-his-word" label.
-  7. Where a repo's config sets "review_rounds" (N): once reviews have found problems on N
+  7. Where a repo's config sets "review_rounds" (N): once Codex has found problems on N
      commits, a further fix commit needs his word (no endless review and fix loop).
 Pilot: merges are labelled auto-merged and he taps fine/bad on each (20 in the test repos,
 about 60 in Stage Spaces, his "ye sall 9", 14 Dec). One revert or two "bad" and this goes
@@ -39,7 +38,7 @@ import tempfile
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 OTHER_LAB = {"chatgpt-codex-connector[bot]", "chatgpt-codex-connector"}
 HIS_WORD_PATHS = re.compile(
-    r"^(\.github/|ci/|.*merge_gate\.py$|.*other_lab_review\.py$|.*\.workflow\.yml$|MERGING\.md$|(.*/)?decided\.md$)"
+    r"^(\.github/|ci/|.*merge_gate\.py$|.*claude_review\.py$|.*\.workflow\.yml$|MERGING\.md$|(.*/)?decided\.md$)"
     r"|(^|/)(\.env[^/]*|.*secret[^/]*|.*credential[^/]*|.*\.pem|.*\.key)$"
     r"|(^|/)[^/]*(billing|payment|stripe|invoice|pricing|spend)[^/]*(/|$)", re.IGNORECASE)
 HOLD_LABELS = {"hold", "needs-his-word"}
@@ -48,8 +47,8 @@ SELF_CHECKS = {"merge-gate"}
 # A repo can add its own rules in .github/merge-gate.json on main (read from the checkout of main,
 # never from the PR): "his_word" more path patterns that need his word; "needs_line" a body line a PR
 # must carry when it touches some paths, e.g. a test run only a machine can do; "also_push" branches
-# moved to the merge commit after a merge (fast-forward only); "reviewer" the workflow whose runs
-# alone count as a Gemini review (rule 3); "review_rounds" the cap on review rounds (rule 7).
+# moved to the merge commit after a merge (fast-forward only); "review_rounds" the cap on review
+# rounds (rule 7).
 CONFIG_FILE = os.path.join(".github", "merge-gate.json")
 
 
@@ -58,7 +57,7 @@ def load_config(path=CONFIG_FILE):
         return {}
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why", "reviewer", "review_rounds"}
+    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why", "review_rounds"}
     if unknown:
         raise RuntimeError(f"unknown keys in {path}: {sorted(unknown)}")
     return cfg
@@ -70,13 +69,6 @@ def gh(*args, raw=False):
         raise RuntimeError(f"gh api {args[0]}: {r.stderr.strip()[:200]}")
     return r.stdout if raw else json.loads(r.stdout or "null")
 
-
-def gh_bytes(path):
-    """A binary download (an artifact's zip); gh follows the redirect to storage."""
-    r = subprocess.run(["gh", "api", path], capture_output=True, check=False)
-    if r.returncode:
-        raise RuntimeError(f"gh api {path}: {r.stderr.decode(errors='replace').strip()[:200]}")
-    return r.stdout
 
 
 def gh_all(path, key=None):
@@ -108,104 +100,10 @@ def codex_receipt(comments, head):
     return False
 
 
-GEMINI_MARK = "Gemini review"
-REVIEW_BOT = "github-actions[bot]"
-REVIEW_ARTIFACT = "other-lab-reviews"
-# Runs that only main's copy of a workflow can make: a branch can't add a schedule, and a manual
-# run from a branch shows that branch. push and pull_request runs can come from a branch's edit.
-TRUSTED_EVENTS = {"schedule", "workflow_dispatch"}
-
-
-def gemini_from_comments(comments, owner):
-    """Gemini reviews as posted from the owner's account (repos with no "reviewer" workflow).
-    Each: {"head": sha7, "findings": the finding numbers ([] when clean, None when unreadable),
-    "cut": bool, "at": time}."""
-    out = []
-    for c in comments:
-        if c.get("user", {}).get("login") != owner:
-            continue
-        m = re.match(rf"{GEMINI_MARK} of ([0-9a-f]{{7,40}})", c["body"])
-        if not m:
-            continue
-        n = sorted({int(x) for x in re.findall(r"^(\d+)\. \*\*", c["body"], re.MULTILINE)})
-        clean = "No serious problems found." in c["body"]
-        out.append({"head": m.group(1), "findings": [] if clean else (n or None),
-                    "cut": "only the first part was reviewed" in c["body"], "at": c["created_at"]})
-    return out
-
-
-def run_is_trusted(run, workflow, default_branch):
-    """True when a run is main's copy of the review workflow, finished green."""
-    return (run.get("path") == workflow and run.get("event") in TRUSTED_EVENTS
-            and run.get("head_branch") == default_branch and run.get("conclusion") == "success")
-
-
-def gemini_from_runs(comments, number, workflow, default_branch):
-    """Gemini reviews of PR <number> made by the review workflow's own runs.
-    The bot's comment only says which run to read; what counts is that run's artifact, which no
-    other run (a branch's edited copy of a workflow included) can write into."""
-    import io
-    import zipfile
-    runs = {}
-    for c in comments:
-        if c.get("user", {}).get("login") == REVIEW_BOT and c["body"].startswith(GEMINI_MARK):
-            for x in re.findall(rf"^Run: https://github\.com/{re.escape(REPO)}/actions/runs/(\d+)", c["body"], re.MULTILINE):
-                runs.setdefault(int(x), []).append(c)
-    out = []
-    for rid in sorted(runs):
-        try:
-            run = gh(f"repos/{REPO}/actions/runs/{rid}")
-        except RuntimeError:
-            continue  # a deleted run counts as no review, and doesn't stop the gate
-        if not run_is_trusted(run, workflow, default_branch):
-            continue
-        for art in gh(f"repos/{REPO}/actions/runs/{rid}/artifacts")["artifacts"]:
-            if art["name"] != REVIEW_ARTIFACT:
-                continue
-            if art.get("expired"):  # fail closed: the review is gone, so it covers nothing but still counts as a round
-                for c in runs[rid]:
-                    m = re.match(rf"{GEMINI_MARK} of ([0-9a-f]{{7,40}})", c["body"])
-                    out.append({"head": m.group(1) if m else "", "findings": None, "cut": True, "at": c["created_at"]})
-                continue
-            with zipfile.ZipFile(io.BytesIO(gh_bytes(f"repos/{REPO}/actions/artifacts/{art['id']}/zip"))) as z:
-                got = json.loads(z.read("reviews.json"))
-            out += [{"head": r["head"], "findings": list(range(1, r["findings"] + 1)) if isinstance(r["findings"], int)
-                     else r["findings"], "cut": r["cut"], "at": r["at"]} for r in got if r.get("pr") == number]
-    return out
-
-
-def review_state(reviews, comments, head, owner):
-    """(covered, open_findings) for the head commit from a list of Gemini reviews.
-    A review of a cut diff doesn't cover. Findings close with a later "Answered:" comment from the
-    owner's account (the writer answers) whose first line names each number."""
-    mine = [r for r in reviews if r["head"][:7] == head[:7]]
-    if not mine:
-        return False, None
-    review = max(mine, key=lambda r: r["at"])
-    if review["cut"]:
-        return False, None
-    if review["findings"] == []:
-        return True, []
-    if review["findings"] is None:
-        return True, ["unreadable review"]  # findings in a form we can't count stay open
-    numbers = set(review["findings"])
-    answered = set()
-    for c in comments:
-        if c.get("user", {}).get("login") == owner and c["created_at"] > review["at"] and c["body"].startswith("Answered:"):
-            answered |= {int(n) for n in re.findall(r"\b(\d+)\b", c["body"].split("\n", 1)[0])}  # first line only
-    return True, sorted(numbers - answered)
-
-
-def gemini_state(comments, head, owner):
-    """(covered, open_findings) from Gemini comments posted from the owner's account."""
-    return review_state(gemini_from_comments(comments, owner), comments, head, owner)
-
-
-def problem_rounds(gemini_reviews, codex_reviews):
-    """The commits on which a review found problems (Codex leaves a review only when it has some;
+def problem_rounds(codex_reviews):
+    """The commits on which Codex found problems (it leaves a review only when it has some;
     a clean run leaves a receipt comment). Each is one round of review and fix."""
-    shas = {r["head"][:7] for r in gemini_reviews if r["findings"] != [] and r["head"]}
-    shas |= {r["commit_id"][:7] for r in codex_reviews if r.get("commit_id") and r["state"] in ("COMMENTED", "CHANGES_REQUESTED")}
+    shas = {r["commit_id"][:7] for r in codex_reviews if r.get("commit_id") and r["state"] in ("COMMENTED", "CHANGES_REQUESTED")}
     return sorted(shas)
 
 
@@ -234,16 +132,14 @@ def decide(pr, facts):
         no.append(f"CI still running ({', '.join(pending)})")
     if failed:
         no.append(f"CI failed ({', '.join(failed)})")
-    if not (facts["codex_on_head"] or facts["gemini_on_head"]):
-        no.append("no other-lab review of the head commit")
+    if not facts["codex_on_head"]:
+        no.append("no Codex review of the head commit")
     if facts["codex_open_threads"]:
         no.append(f"{facts['codex_open_threads']} Codex finding(s) not resolved (any commit)")
     if facts.get("codex_changes_requested"):
         no.append("Codex requested changes")
     if facts.get("pilot_stopped"):
         no.append(facts["pilot_stopped"])
-    if facts["gemini_on_head"] and facts["gemini_open"]:
-        no.append(f"Gemini finding(s) {facts['gemini_open']} not fixed or answered")
     body = pr.get("body") or ""
     if not re.search(r"^\s*Risk:", body, re.MULTILINE):
         no.append("no Risk: line")
@@ -251,7 +147,7 @@ def decide(pr, facts):
         no.append("no Undo: line")
     cfg = facts.get("config") or {}
     if over_round_cap(facts.get("problem_rounds", []), facts.get("head", ""), cfg.get("review_rounds")):
-        no.append(f"review cap: reviews found problems on {len(facts['problem_rounds'])} commits, "
+        no.append(f"review cap: Codex found problems on {len(facts['problem_rounds'])} commits, "
                   f"the most is {cfg['review_rounds']}; a further round needs his word")
     extra = [re.compile(p) for p in cfg.get("his_word", [])]
     his = [f for f in facts["files"] if HIS_WORD_PATHS.search(f) or any(x.search(f) for x in extra)]
@@ -270,7 +166,7 @@ def decide(pr, facts):
     return no
 
 
-def gather(pr, default_branch, cfg=None):
+def gather(pr, default_branch):
     n, head = pr["number"], pr["head"]["sha"]
     cmp = gh(f"repos/{REPO}/compare/{default_branch}...{head}")
     runs = gh_all(f"repos/{REPO}/commits/{head}/check-runs", "check_runs")
@@ -310,11 +206,6 @@ def gather(pr, default_branch, cfg=None):
         if not threads["pageInfo"]["hasNextPage"]:
             break
         cursor = threads["pageInfo"]["endCursor"]
-    if (cfg or {}).get("reviewer"):
-        gem_reviews = gemini_from_runs(comments, n, cfg["reviewer"], default_branch)
-    else:
-        gem_reviews = gemini_from_comments(comments, owner)
-    gem_on, gem_open = review_state(gem_reviews, comments, head, owner)
     files = []
     for f in gh_all(f"repos/{REPO}/pulls/{n}/files"):
         files.append(f["filename"])
@@ -323,8 +214,7 @@ def gather(pr, default_branch, cfg=None):
     return {"default_branch": default_branch, "head": head, "behind_by": cmp["behind_by"], "checks": checks,
             "codex_on_head": codex, "codex_open_threads": open_threads,
             "codex_changes_requested": latest == "CHANGES_REQUESTED",
-            "gemini_on_head": gem_on, "gemini_open": gem_open or [], "files": files,
-            "problem_rounds": problem_rounds(gem_reviews, codex_reviews)}
+            "files": files, "problem_rounds": problem_rounds(codex_reviews)}
 
 
 def undo_works(pr, default_branch):
@@ -395,7 +285,7 @@ def main():
 
 
 def one(pr, default_branch, stop, cfg=None):
-    facts = gather(pr, default_branch, cfg)
+    facts = gather(pr, default_branch)
     facts["pilot_stopped"] = stop
     facts["config"] = cfg or {}
     reasons = decide(pr, facts)
@@ -417,9 +307,8 @@ def one(pr, default_branch, stop, cfg=None):
         except RuntimeError as e:
             print(f"{tag}: merged, but {branch} was not moved: {e}")
     gh(f"repos/{REPO}/issues/{pr['number']}/labels", "-f", "labels[]=auto-merged")
-    lab = "Codex" if facts["codex_on_head"] else "Gemini"
     gh(f"repos/{REPO}/issues/{pr['number']}/comments", "-f", "body=" +
-       f"Merged by the merge rules (his pick, 14 Dec): CI green on {pr['head']['sha'][:7]}, {lab} review "
+       f"Merged by the merge rules (his pick, 14 Dec): CI green on {pr['head']['sha'][:7]}, Codex review "
        "of that commit with every finding closed, Risk and Undo lines present, revert tried and clean, "
        "nothing on the his-word list.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_")
     print(f"{tag}: merged")
