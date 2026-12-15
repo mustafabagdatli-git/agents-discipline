@@ -10,7 +10,7 @@ A pull request merges itself, with no word from him, only when every rule passes
      commit" receipt when it found nothing. A new push makes it stale. Only Codex counts (his
      "yes to all", 14 Dec, reviewer test): it posts as its own GitHub app, so no comment from
      his account can stand in for it. A fresh Claude review (claude_review.py) runs beside
-     it and only informs; this file never reads it.
+     it; where a repo turns on rule 8 it counts too, but never in place of Codex.
   4. Every Codex finding is closed: its threads resolved, and no "changes requested".
   5. The body has a "Risk:" line and an "Undo:" line, and the undo works: the merged
      change reverts cleanly (tried in a scratch copy).
@@ -18,6 +18,11 @@ A pull request merges itself, with no word from him, only when every rule passes
      and secrets, money; and it has no "hold" or "needs-his-word" label.
   7. Where a repo's config sets "review_rounds" (N): once Codex has found problems on N
      commits, a further fix commit needs his word (no endless review and fix loop).
+  8. Where a repo's config sets "claude_review" (Stage Spaces, his words 14 Dec: "PRs merge once
+     Codex and a fresh Claude review both pass"): the repo's claude-review workflow reviewed the
+     head commit, and found nothing serious or had each finding answered by the writer.
+     Where it sets "needs_check", the named CI check ran and passed on the head commit
+     (a run the machine did, in place of a "pass" line pasted into the body).
 Stall alert (his ask, 14 Dec, after two clean PRs sat 11 hours): a PR that is ready by signals
 read apart from the rules above (not a draft, no hold, CI green, Codex clean on the head commit) and
 still waits after "stall_hours" (default 2) for a reason no person owns gets the label
@@ -54,12 +59,15 @@ STALL_LABEL = "merge-stalled"
 STALL_HOURS = 2
 # Reasons a person owns: a stall alert for these would be noise (his word, a label, a pasted line).
 PERSON_OWNED = ("draft", "his word", "label ", "pilot stopped", "review cap", "no Risk", "no Undo",
-                "touches ", "targets ")
+                "touches ", "targets ", "Claude review found", "take main in")
 # A repo can add its own rules in .github/merge-gate.json on main (read from the checkout of main,
 # never from the PR): "his_word" more path patterns that need his word; "needs_line" a body line a PR
 # must carry when it touches some paths, e.g. a test run only a machine can do; "also_push" branches
 # moved to the merge commit after a merge (fast-forward only); "review_rounds" the cap on review
-# rounds (rule 7); "stall_hours" how long a ready PR may wait before the stall alert.
+# rounds (rule 7); "stall_hours" how long a ready PR may wait before the stall alert; "needs_check" a CI
+# check that must have run and passed on the head when a PR touches some paths (a test run by a machine,
+# not a line pasted into the body); "claude_review" true when the fresh Claude review (claude_review.py)
+# must pass too (rule 8); "strict_behind" true when a PR behind main always waits (rule 1's old form).
 CONFIG_FILE = os.path.join(".github", "merge-gate.json")
 
 
@@ -68,7 +76,8 @@ def load_config(path=CONFIG_FILE):
         return {}
     with open(path, encoding="utf-8") as f:
         cfg = json.load(f)
-    unknown = set(cfg) - {"his_word", "needs_line", "also_push", "why", "review_rounds", "stall_hours"}
+    unknown = set(cfg) - {"his_word", "needs_line", "needs_check", "also_push", "why", "review_rounds",
+                          "stall_hours", "claude_review", "strict_behind"}
     if unknown:
         raise RuntimeError(f"unknown keys in {path}: {sorted(unknown)}")
     return cfg
@@ -128,6 +137,48 @@ def codex_receipt(comments, head):
     return bool(codex_clean_at(comments, head))
 
 
+CLAUDE_POSTER = "github-actions[bot]"  # the repo's claude-review workflow; a person's account can't stand in
+
+
+def claude_review(comments, head, writer=""):
+    """Where the fresh Claude review of the head commit stands (rule 8):
+    "" none yet; "clean" no serious problems; "answered" findings, each answered in a later comment
+    that starts "Answered: Claude review of <sha7>" and has one numbered line per finding;
+    "cut" when the diff was cut at the reviewer's limit (read only in part, so neither clean nor
+    answerable); or "open N" when N findings are not answered. Only the workflow's bot counts as the reviewer;
+    the answer must come from the PR's writer (`writer`, the PR author's login)."""
+    sha7 = head[:7]
+    reviews = [c for c in comments if c["user"]["login"] == CLAUDE_POSTER
+               and c["body"].startswith(f"Claude review of {sha7}")]
+    if not reviews:
+        return ""
+    last = reviews[-1]
+    if "only the first part was reviewed" in last["body"]:
+        # a diff cut at the reviewer's limit was read only in part: neither clean nor answerable
+        return "cut"
+    found = sorted({int(n) for n in re.findall(r"^(\d+)\. \*\*", last["body"], re.MULTILINE)})
+    if not found:
+        return "clean" if "No serious problems found" in last["body"] else ""
+    for a in comments:
+        if (a["user"]["login"] == writer and writer != CLAUDE_POSTER and a.get("created_at", "") >= last.get("created_at", "")
+                and a["body"].lstrip().startswith(f"Answered: Claude review of {sha7}")):
+            said = {int(n) for n in re.findall(r"^\s*(\d+)\.", a["body"], re.MULTILINE)}
+            if set(found) <= said:
+                return "answered"
+    return f"open {len(found)}"
+
+
+def claude_problem_rounds(comments):
+    """The commits on which the repo's Claude review (its bot) found problems: rule 7 counts them
+    with Codex's, so a third fix commit after two rounds of either needs his word."""
+    shas = set()
+    for c in comments:
+        m = re.match(r"Claude review of ([0-9a-f]{7})", c["body"]) if c["user"]["login"] == CLAUDE_POSTER else None
+        if m and re.search(r"^\d+\. \*\*", c["body"], re.MULTILINE):
+            shas.add(m.group(1))
+    return shas
+
+
 def problem_rounds(codex_reviews):
     """The commits on which Codex found problems (it leaves a review only when it has some;
     a clean run leaves a receipt comment). Each is one round of review and fix."""
@@ -148,7 +199,10 @@ def decide(pr, facts):
         no.append("draft")
     if pr["base"]["ref"] != facts["default_branch"]:
         no.append(f"targets {pr['base']['ref']}, not {facts['default_branch']}")
-    if facts["behind_by"] > 0:
+    cfg = facts.get("config") or {}
+    if facts["behind_by"] > 0 and cfg.get("strict_behind"):
+        no.append(f"behind main by {facts['behind_by']} commit(s): take main in and run the checks again")
+    elif facts["behind_by"] > 0:
         main_files = facts.get("main_files")
         both = sorted(set(facts["files"]) & set(main_files or []))
         if main_files is None:
@@ -182,7 +236,7 @@ def decide(pr, facts):
         no.append("no Undo: line")
     cfg = facts.get("config") or {}
     if over_round_cap(facts.get("problem_rounds", []), facts.get("head", ""), cfg.get("review_rounds")):
-        no.append(f"review cap: Codex found problems on {len(facts['problem_rounds'])} commits, "
+        no.append(f"review cap: the reviews found problems on {len(facts['problem_rounds'])} commits, "
                   f"the most is {cfg['review_rounds']}; a further round needs his word")
     extra = [re.compile(p) for p in cfg.get("his_word", [])]
     his = [f for f in facts["files"] if HIS_WORD_PATHS.search(f) or any(x.search(f) for x in extra)]
@@ -193,6 +247,19 @@ def decide(pr, facts):
         line = rule["line"].replace("{sha7}", re.escape(facts.get("head", "")[:7]))
         if touched and not re.search(line, body, re.MULTILINE):
             no.append(f"touches {touched[0]}: {rule['why']}")
+    for rule in cfg.get("needs_check", []):
+        touched = [f for f in facts["files"] if re.search(rule["paths"], f)]
+        if touched and facts["checks"].get(rule["check"]) != "success":
+            no.append(f"no passing {rule['check']} run on the head commit ({touched[0]}: {rule['why']})")
+    if cfg.get("claude_review"):
+        state = facts.get("claude_review", "")
+        if not state:
+            no.append("no Claude review of the head commit yet")
+        elif state == "cut":
+            no.append("the Claude review read only part of the diff (it was cut at its limit): split the PR, or it needs his word")
+        elif state.startswith("open"):
+            no.append(f"Claude review found {state.split()[1]} problem(s): fix them, or answer each in a comment "
+                      f"that starts \"Answered: Claude review of {facts.get('head', '')[:7]}\"")
     held = HOLD_LABELS & {l["name"] for l in pr.get("labels", [])}
     if held:
         no.append(f"label {', '.join(held)}")
@@ -304,8 +371,9 @@ def gather(pr, default_branch):
             "codex_on_head": codex, "codex_open_threads": open_threads,
             "codex_clean_at": clean_at,
             "ci_done_at": max(done_at) if done_at else "", "comments": comments,
+            "claude_review": claude_review(comments, head, pr["user"]["login"]),
             "codex_changes_requested": latest == "CHANGES_REQUESTED",
-            "files": files, "problem_rounds": problem_rounds(codex_reviews)}
+            "files": files, "problem_rounds": sorted(set(problem_rounds(codex_reviews)) | claude_problem_rounds(comments))}
 
 
 def undo_works(pr, default_branch):
