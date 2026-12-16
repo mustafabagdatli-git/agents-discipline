@@ -10,7 +10,7 @@ A complement to AGENTS.md: that file tells agents what to do; this one is what t
 - **[examples/](./examples/)** — domain-specific elaborations:
   - [`engineering/AGENTS_DISCIPLINE.md`](./examples/engineering/AGENTS_DISCIPLINE.md) — Python + pytest stack with a working structural-enforcement gate.
 - **[verifier/](./verifier/)** — reference implementations of structural-enforcement gates:
-  - [`check_pytest_signature.py`](./verifier/check_pytest_signature.py) — stdlib-only Python. Rejects agent reports that don't contain a verbatim pytest summary line. Drop into any Python project's CI.
+  - [`check_pytest_signature.mjs`](./verifier/check_pytest_signature.mjs) — Node, no dependencies. Rejects agent reports that don't contain a verbatim pytest summary line. Drop into any project's CI (the CI runner needs Node; the project under test does not).
 - **[LICENSE](./LICENSE)** — Creative Commons Attribution-ShareAlike 4.0 (CC BY-SA 4.0). Adapt freely with attribution.
 
 ## Why this exists
@@ -24,7 +24,7 @@ The fix is structural: a gate that rejects agent reports without verifiable evid
 1. Drop a copy of `AGENTS_DISCIPLINE.md` at the root of your project for orientation.
 2. Build a structural-enforcement gate. Pick the path that matches your stack:
 
-   **Engineering / Python+pytest:** fork `verifier/check_pytest_signature.py` (stdlib-only, drop-in for CI). Wire as a blocking PR check.
+   **Engineering / Python+pytest:** fork `verifier/check_pytest_signature.mjs` (Node, no dependencies, drop-in for CI). Wire as a blocking PR check.
 
    **Engineering / other stacks:** write the equivalent — a script that exits 0/1 based on whether the agent report contains the structural artifact your stack produces (regex match, file-presence check, metadata field).
 
