@@ -218,4 +218,9 @@ export function main(argv = process.argv.slice(2)) {
   return 1;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) process.exitCode = main();
+// True when node was started with this file, also through a symlink (a symlinked gate must still gate).
+function isEntry() {
+  try { return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
+}
+
+if (isEntry()) process.exitCode = main();
