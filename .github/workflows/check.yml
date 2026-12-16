@@ -3,13 +3,14 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch: {}  # the merge gate starts it on main after its own merges (rule 9)
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
-      - run: pip install pyyaml
-      - run: python3 ci/check.py
+          node-version: "22"
+      - run: npm install --no-save --no-package-lock --prefix ci yaml@2.9.1
+      - run: node ci/check.mjs
