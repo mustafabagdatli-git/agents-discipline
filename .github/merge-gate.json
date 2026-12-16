@@ -1,0 +1,12 @@
+{
+  "why": "A red check on main holds every other merge until main is fixed (rule 9; his \"ok\", 16 Dec, for Stage Spaces, switched on here with the move to the Node gate).",
+  "main_red_holds": {
+    "checks": [
+      "check"
+    ],
+    "dispatch": {
+      "check.yml": "check"
+    },
+    "look_back": 30
+  }
+}
