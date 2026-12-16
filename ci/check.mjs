@@ -44,6 +44,10 @@ function* walk(dir) {
 const all = [...walk(ROOT)];
 const rel = (p) => path.relative(ROOT, p).split(path.sep).join('/');
 const ending = (ext) => all.filter((p) => p.endsWith(ext));
+// A text file with its line endings made \n, as Python's read_text() gave it (CRLF and lone CR both).
+const readText = (p) => fs.readFileSync(p, 'utf8').replace(/\r\n?/g, '\n');
+// Why a child process did not finish cleanly: its exit code, the signal that stopped it, or the error.
+const howEnded = (r) => (r.error ? r.error.message : r.signal ? `stopped by ${r.signal}` : `exit ${r.status}`);
 
 function frontMatter(text) {
   if (!text.startsWith('---\n')) return null;
@@ -79,7 +83,7 @@ function partMatch(name, glob) {
 
 const needsNameFile = path.join(CI, 'needs-name.txt');
 const NEEDS_NAME_GLOBS = fs.existsSync(needsNameFile)
-  ? fs.readFileSync(needsNameFile, 'utf8').split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
+  ? readText(needsNameFile).split('\n').map((l) => l.trim()).filter((l) => l && !l.startsWith('#'))
   : [];
 
 function isAgentOrSkill(p) {
@@ -97,7 +101,7 @@ const problems = [];
 for (const p of ending('.md')) {
   let meta;
   try {
-    meta = frontMatter(fs.readFileSync(p, 'utf8'));
+    meta = frontMatter(readText(p));
   } catch (error) {
     problems.push(`${rel(p)}: front matter does not parse (${String(error.message).split('\n')[0]})`);
     continue;
@@ -115,13 +119,13 @@ for (const p of ending('.md')) {
 
 for (const p of ending('.mjs')) {
   const r = spawnSync(process.execPath, ['--check', p], { encoding: 'utf8' });
-  if (r.status) problems.push(`${rel(p)}: syntax error (${r.stderr.trim().split('\n').slice(0, 5).join(' ')})`);
+  if (r.status !== 0) problems.push(`${rel(p)}: syntax error (${(r.stderr || '').trim().split('\n').slice(0, 5).join(' ') || howEnded(r)})`);
 }
 
 const py = ending('.py');
 if (py.length) {
   const r = spawnSync('python3', ['-c', 'import sys\nfor f in sys.argv[1:]:\n  try: compile(open(f, "rb").read(), f, "exec")\n  except (SyntaxError, ValueError) as e: print(f + "\\t" + str(e).replace("\\n", " "))', ...py], { encoding: 'utf8' });
-  if (r.error || r.status) problems.push(`python3 could not compile the ${py.length} .py file(s) left (${r.error?.message ?? r.stderr.trim().slice(-200)})`);
+  if (r.status !== 0) problems.push(`python3 could not compile the ${py.length} .py file(s) left (${(!r.error && (r.stderr || '').trim().slice(-200)) || howEnded(r)})`);
   for (const line of (r.stdout || '').split('\n').filter(Boolean)) {
     const [f, msg] = line.split('\t');
     problems.push(`${rel(f)}: does not compile (${msg})`);
@@ -130,10 +134,10 @@ if (py.length) {
 
 for (const p of ending('.sh')) {
   const r = spawnSync('bash', ['-n', p], { encoding: 'utf8' });
-  if (r.status) problems.push(`${rel(p)}: shell syntax error (${r.stderr.trim()})`);
+  if (r.status !== 0) problems.push(`${rel(p)}: shell syntax error (${(r.stderr || '').trim() || howEnded(r)})`);
   else if (p.endsWith('.test.sh')) {
     const t = spawnSync('bash', [p], { encoding: 'utf8', cwd: path.dirname(p), maxBuffer: 64 * 1024 * 1024 });
-    if (t.status) problems.push(`${rel(p)}: test failed\n${(t.stdout || '').slice(-800)}${(t.stderr || '').slice(-800)}`);
+    if (t.status !== 0) problems.push(`${rel(p)}: test failed (${howEnded(t)})\n${(t.stdout || '').slice(-800)}${(t.stderr || '').slice(-800)}`);
   }
 }
 

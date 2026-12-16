@@ -221,7 +221,10 @@ export function translate(src, startFlags = '') {
       if ((m = /^\(\?([aimsxuL]*)(?:-([imsx]+))?:/.exec(r)) && (m[1] || m[2])) {
         if ((m[1] || '').includes('L')) throw new SyntaxError('the L flag is not supported');
         const next = { ...sc };
+        if ((m[1] || '').includes('a') && (m[1] || '').includes('u')) throw new SyntaxError("bad inline flags: flags 'a', 'u' and 'L' are incompatible");
         for (const f of m[1] || '') if ('aimsx'.includes(f)) next[f] = true;
+        // (?u:...) undoes an enclosing (?a:...) scope, but not a global (?a), as in Python
+        if ((m[1] || '').includes('u') && !flags.has('a')) next.a = false;
         for (const f of m[2] || '') next[f] = false;
         out += '(?:'; open(false); groupStack.push(true); scopes.push(next); i += m[0].length; continue;
       }
@@ -244,7 +247,8 @@ export function translate(src, startFlags = '') {
     if (c === '{') {
       // a real repeat {n}, {n,}, {,m}, {n,m}; anything else is a literal brace, as in Python
       const m = /^\{(\d*)(,?)(\d*)\}/.exec(rest(i));
-      if (m && (m[1] || m[3])) { out += m[2] && !m[1] ? `{0,${m[3]}}` : m[0]; i += m[0].length; if (at(i) === '?' || at(i) === '+') { if (at(i) === '+') throw new SyntaxError('possessive repeats are not supported'); out += '?'; i++; } continue; }
+      // {,} is {0,}, as in Python
+      if (m && (m[1] || m[3] || m[2])) { out += m[2] && !m[1] ? `{0,${m[3]}}` : m[0]; i += m[0].length; if (at(i) === '?' || at(i) === '+') { if (at(i) === '+') throw new SyntaxError('possessive repeats are not supported'); out += '?'; i++; } continue; }
       out += hex(123); i++; continue;
     }
     if (c === '}' || c === ']') { out += hex(c.codePointAt(0)); i++; continue; }
