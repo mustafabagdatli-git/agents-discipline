@@ -28,7 +28,7 @@ Or with mixed results:
 =========================== 1 error in 0.06s =============================
 ```
 
-Reports without a matching line are rejected without further review by [`verifier/check_pytest_signature.py`](../../verifier/check_pytest_signature.py).
+Reports without a matching line are rejected without further review by [`verifier/check_pytest_signature.mjs`](../../verifier/check_pytest_signature.mjs).
 
 ### 2. Source-grounded vocabulary
 
@@ -68,20 +68,20 @@ If a step couldn't run, report the failure. Specifics:
 
 ### 5. Structural enforcement
 
-The verifier at [`verifier/check_pytest_signature.py`](../../verifier/check_pytest_signature.py) is the structural gate.
+The verifier at [`verifier/check_pytest_signature.mjs`](../../verifier/check_pytest_signature.mjs) is the structural gate.
 
 Wire it into agent dispatch as a BLOCKING pre-review check at the PR/MR stage (not post-merge, where it would only notify after the fact). Exit code 0 = PR proceeds; exit code 1 = PR blocked until fixed.
 
 ```bash
 # In the brief, instruct the agent:
-python verifier/check_pytest_signature.py /path/to/agent_report.md
+node verifier/check_pytest_signature.mjs /path/to/agent_report.md
 # Exit 0 = pass, exit 1 = reject, 2 = usage error, 3 = I/O error
 
 # In CI / PR check (GitHub Actions example, blocking on failure):
 - name: Verify agent reports (blocks PR on fail)
   run: |
     for report in reports/*.md; do
-      python verifier/check_pytest_signature.py "$report" || exit 1
+      node verifier/check_pytest_signature.mjs "$report" || exit 1
     done
 ```
 
@@ -89,7 +89,7 @@ Run `--self-test` once per CI cache-bust to confirm the verifier itself behaves 
 
 Reports failing the structural check are rejected without substantive review. Reject as data, not as judgment.
 
-Verify the verifier itself before trusting it: `python verifier/check_pytest_signature.py --self-test` runs inline regression tests covering positive cases (six pytest-tail variants including "no tests ran" and timing-free), negative cases (✓-mark fabrication, "should pass" subjunctive, etc.), and the prepend-real-tail bypass.
+Verify the verifier itself before trusting it: `node verifier/check_pytest_signature.mjs --self-test` runs inline regression tests covering positive cases (six pytest-tail variants including "no tests ran" and timing-free), negative cases (✓-mark fabrication, "should pass" subjunctive, etc.), and the prepend-real-tail bypass.
 
 ---
 
