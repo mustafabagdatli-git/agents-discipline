@@ -1,15 +1,19 @@
-# Merge rules as code (his pick, 14 Dec 2026). Copied into each test repo as
-# .github/workflows/merge-gate.yml; the source is claude-extras/system-watch/.
-# Checks every open PR and merges the ones that pass every rule in .github/merge_gate.mjs.
+# Merge rules as code (his pick, 14 Dec 2026). The same file in every repo as
+# .github/workflows/merge-gate.yml; the source is claude-extras/system-watch/. It holds no rules: it calls
+# the one shared gate (system-watch/action.yml, his "ok with this", 17 Dec: one shared merge gate), which
+# checks every open PR and merges the ones that pass every rule in merge_gate.mjs. A repo's own rules
+# are in its .github/merge-gate.json, read from main.
 # Only triggers that run the workflow from main (never from a PR's own copy), so a PR
 # cannot change the rules or this file to merge itself.
-# actions: write is for rule 9 only: after a merge the gate starts check.yml on main.
+# actions: write is for rule 9 only: after a merge the gate starts the repo's named check workflows on main.
 # Turn it off: delete this file (that change itself needs his word).
 name: merge-gate
 on:
-  schedule: [{cron: "23 * * * *"}]
+  # Two times an hour: GitHub started none of the hourly runs from 00:23 to 05:23 UTC on 18 Dec (cause not known), and a gate
+  # that does not run raises no alarm. The concurrency group keeps runs one at a time.
+  schedule: [{cron: "23 * * * *"}, {cron: "53 * * * *"}]
   issue_comment: {types: [created]}
-  workflow_run: {workflows: ["check", "ci", "CI"], types: [completed]}
+  workflow_run: {workflows: ["check", "ci", "CI", "pc-check"], types: [completed]}
   workflow_dispatch: {}
 concurrency: {group: merge-gate, cancel-in-progress: false}
 permissions: {contents: write, pull-requests: write, issues: write, checks: read, statuses: read, actions: write}
@@ -19,12 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: {ref: "${{ github.event.repository.default_branch }}"}
-      - uses: actions/setup-node@v4
-        with: {node-version: "22"}
-      - name: Check open PRs against the rules on main
-        run: |
-          if [ -f .github/merge_gate.mjs ]; then node .github/merge_gate.mjs
-          elif [ -f .github/merge_gate.py ]; then python3 .github/merge_gate.py
-          else echo "The merge rules are not on main yet; nothing merges by rule until they are."; fi
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check open PRs against the shared rules and this repo's merge-gate.json
+        uses: mustafabagdatli-git/claude-extras/system-watch@main
+        with: {run: merge-gate, github-token: "${{ github.token }}"}

@@ -1,5 +1,9 @@
 {
-  "why": "A red check on main holds every other merge until main is fixed (rule 9; his \"ok\", 16 Dec, for Stage Spaces, switched on here with the move to the Node gate).",
+  "why": "A red check on main holds every other merge until main is fixed (rule 9; his \"ok\", 16 Dec, for Stage Spaces, switched on here with the move to the Node gate). This repo runs the one shared gate (claude-extras/system-watch, his \"ok with this\", 17 Dec). Codex and a fresh Claude review both have to pass (rule 8; his words 14 Dec, \"PRs merge once Codex and a fresh Claude review both pass\"), the review posted by the central reviewer app mustafa-reviewer (his \"2\" and his card \"A new reviewer app, used only for this\", 21 Dec).",
+  "claude_review": true,
+  "claude_posters": [
+    "mustafa-reviewer[bot]"
+  ],
   "main_red_holds": {
     "checks": [
       "check"
