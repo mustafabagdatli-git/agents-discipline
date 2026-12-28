@@ -15,10 +15,37 @@ on:
   issue_comment: {types: [created]}
   workflow_run: {workflows: ["check", "ci", "CI", "pc-check"], types: [completed]}
   workflow_dispatch: {}
-concurrency: {group: merge-gate, cancel-in-progress: false}
+# A job is billed at least a full minute, so only an event that can be the last thing a PR waits for starts one
+# (28 Dec 2026: 232 runs of about 5 minutes in 20 hours in Stage Spaces alone): the PC's browser specs passing, a check passing on main,
+# Codex finding nothing, a clean Claude review, or the writer's answers to one. Everything else waits for the
+# next of these or for the schedule. The same test stands twice, because a job's "if" can't be named from here:
+# below as "if", and in the group, which gives an event that is passed over a group of its own. In the shared
+# group it would push out the one run that is waiting. merge_gate_cost.test.mjs keeps the two the same.
+concurrency:
+  group: >-
+    ${{ (
+    github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+    github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+      (github.event.workflow_run.name == 'pc-check' || github.event.workflow_run.event != 'pull_request') ||
+    github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && !github.event.issue.draft &&
+      (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-receipt') ||
+       github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.body, 'Claude review of ') && contains(github.event.comment.body, 'No serious problems found') ||
+       contains(github.event.comment.body, 'Answered: Claude review of '))
+    ) && 'merge-gate' || format('merge-gate-passed-over-{0}', github.run_id) }}
+  cancel-in-progress: false
 permissions: {contents: write, pull-requests: write, issues: write, checks: read, statuses: read, actions: write}
 jobs:
   merge-gate:
+    if: >-
+      ${{ (
+      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
+        (github.event.workflow_run.name == 'pc-check' || github.event.workflow_run.event != 'pull_request') ||
+      github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && !github.event.issue.draft &&
+        (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-receipt') ||
+         github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.body, 'Claude review of ') && contains(github.event.comment.body, 'No serious problems found') ||
+         contains(github.event.comment.body, 'Answered: Claude review of '))
+      ) }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
