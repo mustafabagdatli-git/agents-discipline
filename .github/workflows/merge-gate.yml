@@ -23,7 +23,7 @@ jobs:
           PR: ${{ github.event.issue.number }}
           GO_AHEAD: ${{ github.event.comment.body }}
         run: |
-          [[ "$GO_AHEAD" =~ ^Merge\ go-ahead\ for\ ([0-9a-f]{40})[[:space:]] ]] || { echo "::error::no commit in the go-ahead"; exit 1; }
+          [[ "$GO_AHEAD" =~ ^Merge\ go-ahead\ for\ ([0-9a-f]{40})([[:space:]]|$) ]] || { echo "::error::no commit in the go-ahead"; exit 1; }
           sha="${BASH_REMATCH[1]}"
           gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f "sha=$sha"
           # a merge made with this token starts no workflow by itself, so start main's check; each step runs even if one fails
