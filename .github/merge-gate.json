@@ -1,6 +1,15 @@
 {
-  "why": "A red check on main holds every other merge until main is fixed (rule 9; his \"ok\", 16 Dec, for Stage Spaces, switched on here with the move to the Node gate). This repo runs the one shared gate (claude-extras/system-watch, his \"ok with this\", 17 Dec). Codex and a fresh Claude review both have to pass (rule 8; his words 14 Dec, \"PRs merge once Codex and a fresh Claude review both pass\"), the review posted by the central reviewer app mustafa-reviewer (his \"2\" and his card \"A new reviewer app, used only for this\", 21 Dec).",
+  "why": "A red check on main holds every other merge until main is fixed (rule 9; his \"ok\", 16 Dec, for Stage Spaces, switched on here with the move to the Node gate). This repo runs the one shared gate (claude-extras/system-watch, his \"ok with this\", 17 Dec). Codex and a fresh Claude review both have to pass (rule 8; his words 14 Dec, \"PRs merge once Codex and a fresh Claude review both pass\"), the review posted by the central reviewer app mustafa-reviewer (his \"2\" and his card \"A new reviewer app, used only for this\", 21 Dec). Reviews follow the size of the change: none for notes and tests, Codex for a small fix, both for everything else (rule 10; his \"Three levels\", 30 Dec, picked for ambigui, then the same day \"i hope it goes to all projects all settigs we have\").",
   "claude_review": true,
+  "levels": {
+    "notes": [
+      "^verifier/[^/]+\\.test\\.sh$"
+    ],
+    "app": [],
+    "full": [],
+    "max_files": 10,
+    "max_added": 150
+  },
   "claude_posters": [
     "mustafa-reviewer[bot]"
   ],
