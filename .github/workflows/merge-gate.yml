@@ -1,55 +1,34 @@
-# Merge rules as code (his pick, 14 Dec 2026). The same file in every repo as
-# .github/workflows/merge-gate.yml; the source is claude-extras/system-watch/. It holds no rules: it calls
-# the one shared gate (system-watch/action.yml, his "ok with this", 17 Dec: one shared merge gate), which
-# checks every open PR and merges the ones that pass every rule in merge_gate.mjs. A repo's own rules
-# are in its .github/merge-gate.json, read from main.
-# Only triggers that run the workflow from main (never from a PR's own copy), so a PR
-# cannot change the rules or this file to merge itself.
-# actions: write is for rule 9 only: after a merge the gate starts the repo's named check workflows on main.
-# Turn it off: delete this file (that change itself needs his word).
+# Merges a pull request once our reviewer app says it passed every check.
+# The rules are checked elsewhere; the app then comments "Merge go-ahead for <commit>" and this job merges exactly
+# that commit. A comment from anyone else does nothing, and a commit pushed after the go-ahead isn't merged.
+# The job always runs from main, so a pull request can't change it to merge itself.
+# Turn it off: delete this file.
 name: merge-gate
 on:
-  # Two times an hour: GitHub started none of the hourly runs from 00:23 to 05:23 UTC on 18 Dec (cause not known), and a gate
-  # that does not run raises no alarm. The concurrency group keeps runs one at a time.
-  schedule: [{cron: "23 * * * *"}, {cron: "53 * * * *"}]
   issue_comment: {types: [created]}
-  workflow_run: {workflows: ["check", "ci", "CI", "pc-check"], types: [completed]}
-  workflow_dispatch: {}
-# A job is billed at least a full minute, so only an event that can be the last thing a PR waits for starts one
-# (28 Dec 2026: 232 runs of about 5 minutes in 20 hours in Stage Spaces alone): the PC's browser specs passing, a check passing on main,
-# Codex finding nothing, a clean Claude review, or the writer's answers to one. Everything else waits for the
-# next of these or for the schedule. The same test stands twice, because a job's "if" can't be named from here:
-# below as "if", and in the group, which gives an event that is passed over a group of its own. In the shared
-# group it would push out the one run that is waiting. merge_gate_cost.test.mjs keeps the two the same.
-concurrency:
-  group: >-
-    ${{ (
-    github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-    github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-      (github.event.workflow_run.name == 'pc-check' || github.event.workflow_run.event != 'pull_request') ||
-    github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && !github.event.issue.draft &&
-      (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-receipt') ||
-       github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.body, 'Claude review of ') && contains(github.event.comment.body, 'No serious problems found') ||
-       contains(github.event.comment.body, 'Answered: Claude review of '))
-    ) && 'merge-gate' || format('merge-gate-passed-over-{0}', github.run_id) }}
-  cancel-in-progress: false
-permissions: {contents: write, pull-requests: write, issues: write, checks: read, statuses: read, actions: write}
+permissions: {contents: write, pull-requests: write, issues: write, actions: write}
 jobs:
   merge-gate:
     if: >-
-      ${{ (
-      github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' ||
-      github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' &&
-        (github.event.workflow_run.name == 'pc-check' || github.event.workflow_run.event != 'pull_request') ||
-      github.event_name == 'issue_comment' && github.event.issue.pull_request && github.event.issue.state == 'open' && !github.event.issue.draft &&
-        (github.event.comment.user.login == 'chatgpt-codex-connector[bot]' && contains(github.event.comment.body, 'codex-review-receipt') ||
-         github.event.comment.user.type == 'Bot' && startsWith(github.event.comment.body, 'Claude review of ') && contains(github.event.comment.body, 'No serious problems found') ||
-         contains(github.event.comment.body, 'Answered: Claude review of '))
-      ) }}
+      github.event.issue.pull_request && github.event.issue.state == 'open' &&
+      github.event.comment.user.type == 'Bot' && github.event.comment.user.login == 'mustafa-reviewer[bot]' &&
+      startsWith(github.event.comment.body, 'Merge go-ahead for ')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-        with: {ref: "${{ github.event.repository.default_branch }}"}
-      - name: Check open PRs against the shared rules and this repo's merge-gate.json
-        uses: mustafabagdatli-git/claude-extras/system-watch@main
-        with: {run: merge-gate, github-token: "${{ github.token }}"}
+      - name: Merge the commit the go-ahead names, then check main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          MAIN: ${{ github.event.repository.default_branch }}
+          PR: ${{ github.event.issue.number }}
+          GO_AHEAD: ${{ github.event.comment.body }}
+        run: |
+          [[ "$GO_AHEAD" =~ ^Merge\ go-ahead\ for\ ([0-9a-f]{40})([[:space:]]|$) ]] || { echo "::error::no commit in the go-ahead"; exit 1; }
+          sha="${BASH_REMATCH[1]}"
+          gh api -X PUT "repos/$REPO/pulls/$PR/merge" -f merge_method=squash -f "sha=$sha"
+          # a merge made with this token starts no workflow by itself, so start main's check; each step runs even if one fails
+          failed=0
+          gh api -X POST "repos/$REPO/actions/workflows/check.yml/dispatches" -f "ref=$MAIN" || failed=1
+          gh api "repos/$REPO/issues/$PR/labels" -f "labels[]=auto-merged" || failed=1
+          gh api "repos/$REPO/issues/$PR/comments" -f "body=Merged by the merge rules: every check this change needs passed on ${sha:0:7}." || failed=1
+          exit "$failed"
